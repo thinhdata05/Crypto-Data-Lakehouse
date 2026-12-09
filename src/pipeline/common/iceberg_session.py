@@ -1,5 +1,5 @@
 """
-SparkSession factory configured with Apache Iceberg REST Catalog and MinIO S3FileIO.
+Khởi tạo phiên SparkSession và kết nối PyIceberg REST Catalog trỏ tới MinIO (s3://lakehouse/).
 """
 
 from __future__ import annotations
@@ -10,9 +10,7 @@ from pyspark.sql import SparkSession
 
 
 def get_catalog() -> Any:
-    """
-    Returns a configured PyIceberg REST Catalog instance pointing to s3://lakehouse/.
-    """
+    """Trả về phiên kết nối PyIceberg REST Catalog trỏ tới s3://lakehouse/."""
     from pyiceberg.catalog import load_catalog
 
     rest_uri = os.getenv("ICEBERG_REST_URI", "http://iceberg-rest:8181")
@@ -38,9 +36,7 @@ def get_spark_session(
     app_name: str = "LakehouseCryptoSparkJob",
     master: Optional[str] = None,
 ) -> SparkSession:
-    """
-    Creates or retrieves an active SparkSession configured for Iceberg REST Catalog.
-    """
+    """Khởi tạo hoặc lấy SparkSession đã cấu hình sẵn Iceberg REST Catalog."""
     rest_uri = os.getenv("ICEBERG_REST_URI", "http://iceberg-rest:8181")
     s3_endpoint = os.getenv("MINIO_ENDPOINT", "http://minio:9000")
     s3_access_key = os.getenv("AWS_ACCESS_KEY_ID", "admin")
@@ -50,12 +46,12 @@ def get_spark_session(
 
     builder = (
         SparkSession.builder.appName(app_name)
-        # Iceberg SQL Extensions
+        # Tiện ích mở rộng Iceberg SQL
         .config(
             "spark.sql.extensions",
             "org.apache.iceberg.spark.extensions.IcebergSparkSessionExtensions",
         )
-        # Configure Iceberg REST Catalog
+        # Cấu hình Iceberg REST Catalog
         .config(
             f"spark.sql.catalog.{catalog_name}",
             "org.apache.iceberg.spark.SparkCatalog",
@@ -81,14 +77,14 @@ def get_spark_session(
             s3_secret_key,
         )
         .config("spark.sql.defaultCatalog", catalog_name)
-        # S3A FileSystem configurations for legacy/direct Parquet reads
+        # Cấu hình S3A FileSystem để đọc Parquet trực tiếp/tương thích ngược
         .config("spark.hadoop.fs.s3a.endpoint", s3_endpoint)
         .config("spark.hadoop.fs.s3a.access.key", s3_access_key)
         .config("spark.hadoop.fs.s3a.secret.key", s3_secret_key)
         .config("spark.hadoop.fs.s3a.path.style.access", "true")
         .config("spark.hadoop.fs.s3a.impl", "org.apache.hadoop.fs.s3a.S3AFileSystem")
         .config("spark.hadoop.fs.s3a.connection.ssl.enabled", "false")
-        # Timezone & optimization
+        # Múi giờ & tối ưu hiệu năng
         .config("spark.sql.session.timeZone", "UTC")
         .config("spark.sql.adaptive.enabled", "true")
         .config("spark.driver.memory", "2500m")

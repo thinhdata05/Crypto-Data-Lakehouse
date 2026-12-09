@@ -1,24 +1,20 @@
 """
-Module for normalizing symbols, timestamps, and validating OHLCV market bars
-according to PROJECT_LAKEHOUSE_MIGRATION_SPEC_FINAL.md.
-
-Business Key: (exchange, raw_symbol, timestamp).
-Derived Metadata: (canonical_symbol, base_currency, quote_currency).
+Module chuẩn hóa mã giao dịch (symbol), thời gian (timestamp)
+và định nghĩa các quy tắc kiểm định dữ liệu nến OHLCV.
+Khóa nghiệp vụ chính: (exchange, raw_symbol, timestamp).
 """
 
 from __future__ import annotations
 
 from datetime import datetime, timezone
-import os
-import re
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 import pyarrow as pa
 
-# Baseline cutoff date according to Architecture Spec Section 8
+# Mốc thời gian tối thiểu theo chuẩn kiến trúc
 HISTORICAL_CUTOFF_UTC = datetime(2021, 1, 1, 0, 0, 0, tzinfo=timezone.utc)
 
-# Priority constants (applied within each exchange)
+# Hằng số ưu tiên trong cùng sàn giao dịch (3 > 2 > 1)
 INITIAL_REALTIME_PRIORITY = 1
 HISTORICAL_PRIORITY = 2
 UPDATED_REALTIME_PRIORITY = 3
@@ -52,12 +48,7 @@ def resolve_priority_from_source(
     source: Optional[str],
     explicit_priority: Optional[int] = None,
 ) -> int:
-    """
-    Resolves intra-exchange priority (3 > 2 > 1) from explicit priority or source string.
-    - 1 (INITIAL_REALTIME_PRIORITY): Preliminary WebSocket bar (T='b', source='realtime')
-    - 2 (HISTORICAL_PRIORITY): Historical backfill & Incremental REST API (source='historical')
-    - 3 (UPDATED_REALTIME_PRIORITY): Exchange late correction (T='u', source='correction')
-    """
+    """Xác định độ ưu tiên nội bộ sàn (3 > 2 > 1) từ nguồn dữ liệu."""
     if explicit_priority is not None and explicit_priority in (
         INITIAL_REALTIME_PRIORITY,
         HISTORICAL_PRIORITY,
@@ -69,7 +60,8 @@ def resolve_priority_from_source(
     key = str(source).strip().lower()
     return SOURCE_TO_PRIORITY_MAP.get(key, HISTORICAL_PRIORITY)
 
-# Known quote currencies sorted by length descending for greedy matching
+
+# Danh mục các đồng tiền báo giá phổ biến (sắp xếp theo độ dài giảm dần)
 KNOWN_QUOTE_CURRENCIES = [
     "FDUSD",
     "USDT",
@@ -85,7 +77,7 @@ KNOWN_QUOTE_CURRENCIES = [
     "DAI",
 ]
 
-# Canonical preprocessed column names
+# Danh sách cột dữ liệu chuẩn hóa
 CANONICAL_PREPROCESSED_COLUMNS = [
     "exchange",
     "raw_symbol",
@@ -103,7 +95,7 @@ CANONICAL_PREPROCESSED_COLUMNS = [
     "batch_id",
 ]
 
-# PyArrow schema for preprocessed canonical files
+# Lược đồ PyArrow cho file tiền xử lý canonical
 CANONICAL_PREPROCESSED_ARROW_SCHEMA = pa.schema([
     pa.field("exchange", pa.string()),
     pa.field("raw_symbol", pa.string()),
@@ -123,9 +115,9 @@ CANONICAL_PREPROCESSED_ARROW_SCHEMA = pa.schema([
 
 
 def clean_raw_symbol(raw_symbol: str) -> str:
-    """Strips partition prefix (e.g. 'symbol=') and whitespace."""
+    """Làm sạch tiền tố phân vùng (ví dụ 'symbol=') và khoảng trắng thừa."""
     if not raw_symbol:
-        raise ValueError("Raw symbol cannot be empty.")
+        raise ValueError("Raw symbol không được để trống.")
     s = str(raw_symbol).strip().upper()
     if s.startswith("SYMBOL="):
         s = s.replace("SYMBOL=", "")
@@ -133,11 +125,7 @@ def clean_raw_symbol(raw_symbol: str) -> str:
 
 
 def split_alpaca_symbol(raw_symbol: str) -> Tuple[str, str, str]:
-    """
-    Parses an Alpaca raw symbol (e.g., 'BAT/USD', 'symbol=BTC_USD')
-    into (base_currency, quote_currency, canonical_symbol).
-    Canonical symbol format: '{base}-{quote}'.
-    """
+    """Tách mã Alpaca thành (base_currency, quote_currency, canonical_symbol)."""
     s = clean_raw_symbol(raw_symbol)
     delimiter = "/" if "/" in s else ("_" if "_" in s else "-")
 
@@ -147,19 +135,13 @@ def split_alpaca_symbol(raw_symbol: str) -> Tuple[str, str, str]:
             base, quote = parts[0], parts[1]
             return base, quote, f"{base}-{quote}"
 
-    # Fallback if no delimiter
     return s, "USD", f"{s}-USD"
 
 
 def split_binance_symbol(raw_symbol: str) -> Tuple[str, str, str]:
-    """
-    Parses a Binance concatenated raw symbol (e.g., 'BATUSDT', 'AAVEUSDC', 'ETHBTC')
-    into (base_currency, quote_currency, canonical_symbol).
-    Canonical symbol format: '{base}-{quote}'.
-    """
+    """Tách mã Binance viết liền thành (base_currency, quote_currency, canonical_symbol)."""
     s = clean_raw_symbol(raw_symbol)
 
-    # If already delimited with '_' or '/' or '-'
     for delim in ("_", "/", "-"):
         if delim in s:
             parts = [p for p in s.split(delim) if p]
@@ -167,23 +149,18 @@ def split_binance_symbol(raw_symbol: str) -> Tuple[str, str, str]:
                 base, quote = parts[0], parts[1]
                 return base, quote, f"{base}-{quote}"
 
-    # Match trailing quote currency
     for quote in KNOWN_QUOTE_CURRENCIES:
         if s.endswith(quote) and len(s) > len(quote):
             base = s[: -len(quote)]
             return base, quote, f"{base}-{quote}"
 
-    # Fallback
     return s, "UNKNOWN", f"{s}-UNKNOWN"
 
 
 def normalize_timestamp(raw_ts: Any) -> datetime:
-    """
-    Converts various timestamp formats (pandas Timestamp, ISO string, milliseconds,
-    nanoseconds, Unix epoch seconds) to timezone-aware UTC datetime.
-    """
+    """Quy đổi các định dạng thời gian về kiểu datetime UTC."""
     if raw_ts is None:
-        raise ValueError("Timestamp cannot be null.")
+        raise ValueError("Timestamp không được null.")
 
     if isinstance(raw_ts, datetime):
         if raw_ts.tzinfo is None:
@@ -201,11 +178,11 @@ def normalize_timestamp(raw_ts: Any) -> datetime:
             pass
 
     if isinstance(raw_ts, (int, float)):
-        if raw_ts > 1e16:  # Nanos
+        if raw_ts > 1e16:
             sec = raw_ts / 1e9
-        elif raw_ts > 1e13:  # Micros
+        elif raw_ts > 1e13:
             sec = raw_ts / 1e6
-        elif raw_ts > 1e10:  # Millis
+        elif raw_ts > 1e10:
             sec = raw_ts / 1e3
         else:
             sec = float(raw_ts)
@@ -218,7 +195,7 @@ def normalize_timestamp(raw_ts: Any) -> datetime:
             return dt.replace(tzinfo=timezone.utc)
         return dt.astimezone(timezone.utc)
 
-    raise ValueError(f"Unsupported timestamp format: {type(raw_ts)}: {raw_ts}")
+    raise ValueError(f"Không hỗ trợ định dạng timestamp: {type(raw_ts)}: {raw_ts}")
 
 
 def validate_ohlcv_record(
@@ -229,10 +206,7 @@ def validate_ohlcv_record(
     volume_val: float,
     trade_count_val: Optional[int] = 0,
 ) -> Tuple[bool, Optional[str]]:
-    """
-    Validates logical market sanity of an OHLCV candle.
-    Returns (is_valid, reason).
-    """
+    """Kiểm tra tính hợp lệ logic của một nến OHLCV."""
     if any(v is None for v in (open_val, high_val, low_val, close_val, volume_val)):
         return False, "Null value in core price/volume fields"
 
@@ -257,6 +231,7 @@ def validate_ohlcv_record(
     return True, None
 
 
+# Biểu thức SQL kiểm tra 7 quy tắc hợp lệ của nến OHLCV
 OHLCV_SANITY_SQL_PREDICATE = """
     open > 0.0 AND high > 0.0 AND low > 0.0 AND close > 0.0
     AND volume >= 0.0
@@ -285,7 +260,7 @@ OHLCV_VIOLATION_SQL_PREDICATE = """
     OR open IS NULL OR high IS NULL OR low IS NULL OR close IS NULL OR volume IS NULL
 """.strip()
 
-
+# Thứ bậc ưu tiên cặp đồng tiền báo giá
 BINANCE_PREFERRED_QUOTE_ORDER = ["USDT", "USDC", "USD", "BTC", "ETH", "BNB"]
 ALPACA_PREFERRED_QUOTE_ORDER = ["USD", "USDT", "USDC"]
 
@@ -294,19 +269,12 @@ def resolve_preferred_quote_symbols(
     raw_symbols: List[str],
     exchange: str = "binance",
 ) -> Set[str]:
-    """
-    Enforces SPEC_FINAL Section 4 Scope Rule:
-    Each underlying asset base currency retains exactly 1 quote currency.
-    For Binance: prefers USDT > USDC > USD > BTC.
-    For Alpaca: prefers USD > USDT > USDC.
-    Returns the set of raw symbols selected.
-    """
+    """Chọn lọc đúng 1 cặp tiền báo giá ưu tiên cho mỗi tài sản cơ sở trên từng sàn."""
     from collections import defaultdict
 
     split_fn = split_alpaca_symbol if exchange.lower() == "alpaca" else split_binance_symbol
     order = ALPACA_PREFERRED_QUOTE_ORDER if exchange.lower() == "alpaca" else BINANCE_PREFERRED_QUOTE_ORDER
 
-    # Map base -> list of (priority_rank, raw_sym)
     base_map = defaultdict(list)
     for raw_sym in set(raw_symbols):
         clean_sym = clean_raw_symbol(raw_sym)
@@ -320,4 +288,3 @@ def resolve_preferred_quote_symbols(
         selected.add(candidates[0][1])
 
     return selected
-

@@ -1,10 +1,8 @@
 """
-Incremental REST API Fetcher for Alpaca and Binance.
-In accordance with PROJECT_LAKEHOUSE_MIGRATION_SPEC_FINAL.md Section 19.B:
-- Fetches recent minute bars via REST API.
-- Normalizes using canonical preprocessor schema.
-- Gathers source='historical', priority=HISTORICAL_PRIORITY (priority=2).
-- Prepares staging Parquet for downstream Bronze/Silver/Curated Silver/Gold ingestion.
+Thu thập dữ liệu nến 1 phút từ REST API của Alpaca và Binance.
+- Lấy nến mới nhất qua REST API.
+- Chuẩn hóa theo lược đồ tiền xử lý chuẩn (source='historical', priority=2).
+- Ghi file Parquet tạm vào staging để nạp tiếp xuống Bronze/Silver.
 """
 
 from __future__ import annotations
@@ -42,7 +40,7 @@ def _load_dotenv_if_present() -> None:
                     if line and not line.startswith("#") and "=" in line:
                         k, v = line.split("=", 1)
                         k, v = k.strip(), v.strip().strip("\"'")
-                        if k and k not in os.environ:
+                        if k and (k not in os.environ or not os.environ[k].strip()):
                             os.environ[k] = v
         except Exception:
             pass
@@ -57,7 +55,7 @@ def fetch_binance_klines(
     start_time_ms: int | None = None,
     end_time_ms: int | None = None,
 ) -> list[dict]:
-    """Fetches public klines from Binance REST API."""
+    """Lấy dữ liệu nến kline công khai từ Binance REST API."""
     url = f"https://api.binance.com/api/v3/klines?symbol={symbol}&interval={interval}&limit={limit}"
     if start_time_ms:
         url += f"&startTime={start_time_ms}"
@@ -73,9 +71,7 @@ def fetch_binance_klines(
 
     results = []
     for item in data:
-        # Binance kline format:
-        # 0: Open time, 1: Open, 2: High, 3: Low, 4: Close, 5: Volume,
-        # 6: Close time, 7: Quote asset volume, 8: Number of trades
+        # Định dạng kline Binance: 0: Open time, 1: Open, 2: High, 3: Low, 4: Close, 5: Volume, 8: Number of trades
         results.append({
             "timestamp": pd.to_datetime(item[0], unit="ms", utc=True),
             "open": float(item[1]),
@@ -137,7 +133,7 @@ def fetch_alpaca_bars(
 
 
 def get_approved_universe() -> dict[str, set[str]]:
-    """Loads approved canonical symbols per exchange from dim_symbol to enforce Data Governance."""
+    """Tải danh sách symbol hợp lệ của từng sàn từ manifest/dim_symbol để đảm bảo quy tắc quản trị dữ liệu."""
     try:
         from pyiceberg.catalog import load_catalog
         rest_uri = os.getenv("ICEBERG_REST_URI", "http://rest:8181")
@@ -197,7 +193,7 @@ def run_incremental_fetch(
     binance_symbols = binance_symbols or ["BTCUSDT", "ETHUSDT"]
     alpaca_symbols = alpaca_symbols or ["BTC_USD", "ETH_USD"]
 
-    # Enforce Symbol Universe Governance against Gold Dimension Table
+    # Kiểm tra danh sách symbol hợp lệ theo từng sàn
     approved_universe = get_approved_universe()
     if approved_universe.get("binance"):
         filtered_binance = [s for s in binance_symbols if s in approved_universe["binance"]]
@@ -223,7 +219,7 @@ def run_incremental_fetch(
     print(f"[{datetime.now(timezone.utc).isoformat()}] Starting incremental REST fetch (Batch: {batch_id})...")
     print(f"Active approved symbols: Binance={binance_symbols}, Alpaca={alpaca_symbols}")
 
-    # 1. Fetch Binance
+    # 1. Lấy dữ liệu từ Binance
     for sym in binance_symbols:
         try:
             print(f"Fetching Binance REST bars for {sym}...")
@@ -249,7 +245,7 @@ def run_incremental_fetch(
                     "close": bar["close"],
                     "volume": bar["volume"],
                     "trade_count": bar["trade_count"],
-                    "source": "historical",  # SPEC Section 19.B: source='historical', priority=2
+                    "source": "historical",  # Chuẩn hóa REST incremental: source='historical', priority=2
                     "base_currency": base,
                     "quote_currency": quote,
                     "canonical_symbol": canonical,
@@ -271,7 +267,7 @@ def run_incremental_fetch(
         except Exception as e:
             print(f"Error fetching Binance {sym}: {e}", file=sys.stderr)
 
-    # 2. Fetch Alpaca
+    # 2. Lấy dữ liệu từ Alpaca
     for sym in alpaca_symbols:
         try:
             print(f"Fetching Alpaca REST bars for {sym}...")

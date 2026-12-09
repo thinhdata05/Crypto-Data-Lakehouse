@@ -1,49 +1,61 @@
-# Đặc Tả Kiến Trúc Phase 2: Đề Xuất Thiết Lập Hạ Tầng Cloud & Triển Khai Sản Xuất (AWS)
+# Đặc Tả Kiến Trúc Phase 2: Thiết Lập Hạ Tầng AWS Cloud & Hội Tụ Single-Writer
 
 > [!IMPORTANT]
-> **Tài liệu đề xuất kiến trúc Cloud (Cloud Architectural Proposal & Reference)**:
-> Tài liệu này là **bản đặc tả thiết kế kiến trúc chuẩn** cho Phase 2 (triển khai trên AWS Cloud). 
-> Repository Local hiện tại chỉ tập trung vào vai trò **Lightweight Producer** (kết thúc tại `lakehouse.silver.bars` $\to$ xuất bản lát cắt Parquet và `_manifest.json` vào `confirmed/`). Toàn bộ kiến trúc Cloud được thiết kế độc lập dưới dạng AWS Managed Services (IaC / Terraform) và không phụ thuộc vào codebase của Local. Khi triển khai Cloud thật, hệ thống sẽ sử dụng hạ tầng AWS được đề xuất trong tài liệu này cùng pipeline/IaC độc lập.
+> **Phân tách ranh giới Local Producer vs. Cloud Deployment Scaffold**:
+> - Phân hệ Local (`src/`, `airflow/`, `sql/`) chỉ đóng vai trò **Lightweight Producer** (kết thúc tại `lakehouse.silver.bars` $\to$ xuất bản lát cắt Parquet và `_manifest.json` vào `confirmed/`), **không** chứa bảng Gold và **không** mở giao dịch ghi vào AWS Glue Catalog.
+> - Mã nguồn triển khai tối giản cho phân hệ AWS Cloud được tách riêng hoàn toàn trong thư mục [`cloud/`](../../cloud/README.md) gồm: DDL 2 cấp cho Amazon Athena ([`cloud/sql/01_athena_iceberg_ddl.sql`](../../cloud/sql/01_athena_iceberg_ddl.sql)), Dual WebSocket Consumer ([`cloud/realtime_consumer/ws_consumer.py`](../../cloud/realtime_consumer/ws_consumer.py)), Single-Writer Lambda Convergence ([`cloud/convergence/merge_silver_job.py`](../../cloud/convergence/merge_silver_job.py)), và bộ test hợp đồng ([`cloud/tests/test_cloud_contracts.py`](../../cloud/tests/test_cloud_contracts.py)).
+> - **Region triển khai mục tiêu:** `Asia Pacific (Sydney) — ap-southeast-2` (toàn bộ S3, Glue, Athena Engine v3, ECR, ECS Fargate, Lambda, EventBridge phải nằm trên cùng một Region).
 
-> **Phạm vi đặc tả**: Hướng dẫn chi tiết thiết kế hạ tầng AWS (S3 Lifecycle, AWS Glue Data Catalog, IAM Least-Privilege, Athena Serving Views) và mô hình dịch vụ đám mây cho các thành phần: **Realtime Ingestion Service** và **Single-Writer Convergence Service** nhằm hiện thực hóa mô hình **2 Medallion Song Song Hội Tụ Tại Cloud Silver (`silver.bars`)**.
+> **Phạm vi đặc tả**: Thiết kế hạ tầng AWS S3 & Lifecycle Rules, chính sách IAM Least-Privilege, kiến trúc ECS Fargate WebSocket + AWS Lambda Container Image Single-Writer Convergence, và bộ DDL 2 cấp (`crypto_ops`, `crypto_bronze`, `crypto_silver`, `crypto_gold`) cho 8 bảng Iceberg cùng 7 Gold Analytical Views trên Amazon Athena.
 
 ---
 
 ## 1. Mục Tiêu & Mô Hình Dịch Vụ Đám Mây (Target Cloud Architecture)
 
-Mô hình phân tách ranh giới rõ ràng giữa Local Producer và Cloud Consumer:
+Mô hình **Option 1 — 2 Medallion Song Song Hội Tụ Tại Cloud Silver (`crypto_silver.bars`)**:
 
 ```text
-[LOCAL MACHINE: Lightweight Producer]                 [AWS CLOUD INFRASTRUCTURE: Single Source of Truth]
-raw/ ─► staging/canonical/                            S3: s3://<cloud>-lakehouse/confirmed/ (TTL 7 days)
-     ─► bronze.crypto_bars ─► silver.bars                       │
-(Dừng tại silver.bars, KHÔNG tạo Gold)                          ▼
-       │                                              Single-Writer Convergence Service
-       ▼                                              (AWS Lambda / EMR Serverless / ECS)
-publish_confirmed_parquet ── (IAM: confirmed_publisher) ───────►│
-                                                                │
-           WS Alpaca + WS Binance ──► ECS Fargate Consumer ────►│
-                                      (bronze.rt_bars)          ▼
-                                                  Glue Catalog / Iceberg silver.bars
-                                                                │
-                                                                ▼
-                                                  Athena / QuickSight / ML Serving (gold.*)
+[LOCAL MACHINE: Lightweight Producer]                 [AWS CLOUD INFRASTRUCTURE — ap-southeast-2]
+raw/ ─► staging/canonical/                            S3: s3://<TEN_BUCKET>/confirmed/ (TTL 7 days)
+     ─► lakehouse.bronze.crypto_bars                                │
+     ─► lakehouse.silver.bars                                       │ EventBridge wildcard:
+(Dừng tại silver.bars, KHÔNG tạo Gold)                              │ confirmed/*_manifest.json
+       │                                                            ▼
+       ▼                                              Single-Writer Convergence Service
+publish_confirmed_parquet ── (IAM: User 1) ──────────►  AWS Lambda Container Image
+(SHA-256 verify + CLOUD_AWS_ENDPOINT_URL)               (cloud/convergence/merge_silver_job.py)
+                                                                    ▲
+   WS Alpaca (T='b','u') + WS Binance (@kline_1m)                   │ Drain landing Parquets
+       └─► ECS Fargate (ws_consumer.py) ──► S3 bronze/rt_bars_landing/
+                                                                    │
+                                                                    ▼ (Single Writer)
+                                              AWS Glue Data Catalog (Apache Iceberg v2)
+                                                ├─ crypto_ops.{ingestion_manifest, pipeline_audit}
+                                                ├─ crypto_bronze.rt_bars
+                                                ├─ crypto_silver.bars  (16 cột, day(timestamp))
+                                                └─ crypto_gold.{dim_*, agg_daily_*}
+                                                                    │
+                                                                    ▼
+                                              Amazon Athena Engine v3 (7 Gold Semantic Views)
 ```
 
 ---
 
 ## 2. Thiết Kế Hạ Tầng AWS S3 & Vòng Đời Lưu Trữ (Cost-Optimized Lifecycle Rules)
 
-### A. Cấu Trúc Prefix Trên S3 Bucket (`s3://<company>-crypto-lakehouse/`)
+### A. Cấu Trúc Prefix Trên S3 Bucket (`s3://<TEN_BUCKET>/`)
+
 ```text
-s3://<company>-crypto-lakehouse/
-├── confirmed/               # Tầng đệm nhận lát cắt Parquet từ Local (batch_id=*/_manifest.json)
-├── ops/                     # Control Plane: ingestion_manifest/, pipeline_audit/
+s3://<TEN_BUCKET>/
+├── confirmed/                   # Tầng đệm nhận lát cắt Parquet từ Local (batch_id=*/_manifest.json)
+├── athena-results/              # Kết quả truy vấn tạm của Amazon Athena Query Editor
+├── ops/                         # Control Plane (crypto_ops): ingestion_manifest/, pipeline_audit/
 ├── bronze/
-│   └── rt_bars/             # Dữ liệu realtime từ WebSocket/Kafka (WS Alpaca + WS Binance)
+│   ├── rt_bars_landing/         # Vùng đệm landing Parquet từ ECS Fargate (60s/lần), Lambda hút và dọn
+│   └── rt_bars/                 # Bảng Iceberg crypto_bronze.rt_bars (Append-Only)
 ├── silver/
-│   └── bars/                # BẢNG HỘI TỤ CHÍNH (Single Writer hợp nhất rt_bars + confirmed/)
-└── gold/                    # Single Source of Truth cho toàn bộ tầng phục vụ phân tích
+│   └── bars/                    # BẢNG HỘI TỤ CHÍNH crypto_silver.bars (Single Writer)
+└── gold/                        # Single Source of Truth cho tầng phân tích (crypto_gold)
     ├── dim_symbol/
     ├── dim_date/
     ├── agg_daily_crypto_ohlcv/
@@ -51,37 +63,47 @@ s3://<company>-crypto-lakehouse/
 ```
 
 ### B. AWS S3 Lifecycle Rules
+
 1. **Prefix `confirmed/` (TTL 7 ngày)**:
-   - *Nguyên tắc*: Khi file Parquet và `_manifest.json` được Local đẩy lên, tiến trình Cloud Single-Writer Convergence Service (EMR Serverless / Glue / ECS) đọc, xác thực SHA-256 và hợp nhất vào `silver.bars` trong vòng vài phút.
-   - *Hành động*: Cấu hình Lifecycle Rule tự động xóa toàn bộ object trong `confirmed/` sau **7 ngày** (`Expiration: 7 days`).
-2. **Prefix `bronze/rt_bars/` & `silver/bars/`**:
-   - Các file snapshot/metadata cũ hết hạn được dọn dẹp định kỳ bởi `expire_snapshots` (`retain_last => 2`).
-   - Dữ liệu Parquet phân vùng theo `days(timestamp)` lưu trữ dạng `S3 Standard` cho 30 ngày gần nhất, chuyển sang `S3 Standard-Infrequent Access (IA)` sau 30 ngày.
+   - *Nguyên tắc*: Khi file Parquet và `_manifest.json` được Local đẩy lên, AWS Lambda Convergence kiểm tra SHA-256 và hợp nhất vào `crypto_silver.bars` ngay sau khi EventBridge kích hoạt.
+   - *Hành động*: Tự động xóa object sau **7 ngày** (`Expiration: 7 days`).
+2. **Prefix `silver/` & `bronze/rt_bars/` (Chuyển S3 Standard-IA sau 30 ngày)**:
+   - Dữ liệu Parquet phân vùng theo `day(timestamp)` lưu ở `S3 Standard` trong 30 ngày gần nhất, chuyển sang `S3 Standard-Infrequent Access (IA)` sau **30 ngày**.
+   - *Lưu ý chi phí*: S3 Standard-IA tính phí tối thiểu **128 KB/object** và tối thiểu **30 ngày lưu trữ**; cần chạy Iceberg compaction & `expire_snapshots` định kỳ để tránh lưu file nhỏ trên IA.
+3. **Prefix `athena-results/` (TTL 7 ngày)**:
+   - Tự động xóa file CSV/metadata kết quả truy vấn tạm của Athena sau **7 ngày** để tránh phình dung lượng.
 
 ---
 
 ## 3. Chính Sách Bảo Mật IAM Phân Quyền Tối Thiểu (Least Privilege)
 
-Hệ thống phân tách nghiêm ngặt 2 vai trò IAM độc lập để loại bỏ hoàn toàn nguy cơ Local can thiệp vào Cloud Catalog:
+Hệ thống phân tách nghiêm ngặt giữa quyền ghi vùng đệm của Local và quyền ghi Catalog/Iceberg trên Cloud:
 
-### Role 1: `confirmed_publisher_role` (Gán cho Local Producer)
-- **Mục đích**: Chỉ cho phép Local ghi các file Parquet lát cắt và file `_manifest.json` vào thư mục `confirmed/`.
-- **Tuyệt đối cấm**: Không có quyền ghi vào `bronze/`, `silver/`, `gold/`, không có quyền can thiệp vào AWS Glue Catalog hay Athena.
+### A. IAM User 1: `local-confirmed-publisher` (`LocalConfirmedPublisherPolicy`)
+
+- **Mục đích**: Cho phép máy Local ghi lát cắt Parquet + `_manifest.json` vào `confirmed/` và **đọc ngược lại object để kiểm tra kích thước + mã băm SHA-256** (theo đúng logic xác thực hai chiều trong [`src/pipeline/incremental/publish_confirmed_parquet.py`](../../src/pipeline/incremental/publish_confirmed_parquet.py)).
+- **Tuyệt đối cấm**: Không có quyền ghi vào `bronze/`, `silver/`, `gold/`, không có quyền xóa object hay can thiệp vào AWS Glue / Athena.
+
 ```json
 {
   "Version": "2012-10-17",
   "Statement": [
     {
-      "Sid": "AllowLocalToPublishConfirmedParquet",
+      "Sid": "AllowLocalPublishConfirmedParquet",
       "Effect": "Allow",
       "Action": [
         "s3:PutObject",
-        "s3:AbortMultipartUpload"
+        "s3:GetObject",
+        "s3:AbortMultipartUpload",
+        "s3:ListBucket"
       ],
-      "Resource": "arn:aws:s3:::<company>-crypto-lakehouse/confirmed/*"
+      "Resource": [
+        "arn:aws:s3:::YOUR_BUCKET_NAME",
+        "arn:aws:s3:::YOUR_BUCKET_NAME/confirmed/*"
+      ]
     },
     {
-      "Sid": "DenyEverythingElse",
+      "Sid": "DenyCatalogAndDelete",
       "Effect": "Deny",
       "Action": [
         "glue:*",
@@ -94,22 +116,82 @@ Hệ thống phân tách nghiêm ngặt 2 vai trò IAM độc lập để loại
 }
 ```
 
-### Role 2: `cloud_silver_writer_role` (Gán cho Cloud Convergence Worker / ECS)
-- **Mục đích**: Đọc dữ liệu từ `confirmed/*`, đọc/ghi vào `lakehouse.bronze.rt_bars`, `lakehouse.silver.bars`, `lakehouse.gold.*`, và cập nhật AWS Glue Data Catalog.
+- **Yêu cầu cấu hình `.env` phía Local:**
+  ```env
+  CLOUD_UPLOAD_CONFIRMED=true
+  CLOUD_CONFIRMED_S3_URI=s3://<TEN_BUCKET>/confirmed
+  CLOUD_AWS_ACCESS_KEY_ID=<ACCESS_KEY_ID>
+  CLOUD_AWS_SECRET_ACCESS_KEY=<SECRET_ACCESS_KEY>
+  CLOUD_AWS_REGION=ap-southeast-2
+  CLOUD_AWS_ENDPOINT_URL=https://s3.ap-southeast-2.amazonaws.com
+  ```
+  *(Bắt buộc khai báo `CLOUD_AWS_ENDPOINT_URL` đúng Region; nếu để trống, `publish_confirmed_parquet.py` sẽ fallback về `http://minio:9000`. Nếu dùng tài khoản sandbox/AWS Organizations bị SCP chặn tạo IAM Access Key dài hạn, sử dụng Temporary Credentials kèm `CLOUD_AWS_SESSION_TOKEN`).*
+
+### B. IAM Role 2: `cloud_silver_writer` (`CloudSilverWriterPolicy`) & `ecsTaskExecutionRole`
+
+- **`cloud_silver_writer`** dùng chung cho **ECS Task Role** và **Lambda Execution Role** (Trust Policy cấp cho cả `ecs-tasks.amazonaws.com` và `lambda.amazonaws.com`):
+  ```json
+  {
+    "Version": "2012-10-17",
+    "Statement": [
+      {
+        "Sid": "AllowLakehouseS3ReadWrite",
+        "Effect": "Allow",
+        "Action": [
+          "s3:GetObject",
+          "s3:PutObject",
+          "s3:DeleteObject",
+          "s3:ListBucket",
+          "s3:AbortMultipartUpload"
+        ],
+        "Resource": [
+          "arn:aws:s3:::YOUR_BUCKET_NAME",
+          "arn:aws:s3:::YOUR_BUCKET_NAME/*"
+        ]
+      },
+      {
+        "Sid": "AllowGlueCatalogAccess",
+        "Effect": "Allow",
+        "Action": [
+          "glue:GetDatabase",
+          "glue:GetDatabases",
+          "glue:CreateDatabase",
+          "glue:GetTable",
+          "glue:GetTables",
+          "glue:CreateTable",
+          "glue:UpdateTable",
+          "glue:DeleteTable",
+          "glue:GetPartitions",
+          "glue:BatchCreatePartition"
+        ],
+        "Resource": "*"
+      },
+      {
+        "Sid": "AllowCloudWatchLogs",
+        "Effect": "Allow",
+        "Action": [
+          "logs:CreateLogGroup",
+          "logs:CreateLogStream",
+          "logs:PutLogEvents"
+        ],
+        "Resource": "*"
+      }
+    ]
+  }
+  ```
+- **Tách riêng `ecsTaskExecutionRole` cho ECS Fargate:** Khi tạo ECS Task Definition, gắn `ecsTaskExecutionRole` làm **Task Execution Role** (để ECS agent có quyền kéo Docker image từ Amazon ECR và đẩy log), còn `cloud_silver_writer` gắn làm **Task Role**.
 
 ---
 
-## 4. Đề Xuất Dịch Vụ Triển Khai Cloud & Ghi Chú Kỹ Thuật (AWS Managed Services Proposal)
+## 4. Dịch Vụ Triển Khai Cloud & Ghi Chú Kỹ Thuật (`cloud/`)
 
-> [!NOTE]
-> Hệ thống Cloud được triển khai độc lập thông qua hạ tầng AWS Managed Services và pipeline/IaC riêng biệt. Dưới đây là kiến trúc dịch vụ AWS được đề xuất cho production Cloud.
+### A. Dual-Exchange Realtime Consumer (`cloud/realtime_consumer/ws_consumer.py` trên AWS ECS Fargate)
 
-### A. Dual-Exchange Realtime Consumer (AWS ECS Fargate Task)
-- Chạy dưới dạng AWS ECS Fargate Task (0.5 vCPU, 1 GB RAM) kết nối đồng thời **2 luồng WebSocket**:
-  1. **Alpaca Crypto WebSocket** (`wss://stream.data.alpaca.markets/v1beta3/crypto/us`)
-  2. **Binance Public Combined Kline Stream** (`wss://stream.binance.com:9443/stream?streams=btcusdt@kline_1m/ethusdt@kline_1m/...` — hoàn toàn miễn phí, không cần API key).
-- **Ghi chú kỹ thuật bắt buộc khi xây dựng consumer service trên Cloud**:
-  - Cần bổ sung bộ giải mã (Parser) cho gói tin JSON lồng nhau của **Binance WebSocket (`@kline_1m`)**:
+- Chạy dưới dạng AWS ECS Fargate Task (`0.5 vCPU`, `1 GB RAM`, `Public IP = Turned on`) kết nối đồng thời **2 luồng WebSocket**:
+  1. **Binance Public Combined Kline Stream** (`wss://stream.binance.com:9443/stream?streams=btcusdt@kline_1m/...` — miễn phí, không cần API key).
+  2. **Alpaca Crypto WebSocket** (`wss://stream.data.alpaca.markets/v1beta3/crypto/us` — subscribe cả `bars` và `updatedBars`; tự bỏ qua nếu chưa cấu hình `APCA_API_KEY_ID` / `APCA_API_SECRET_KEY`).
+- **Quy tắc chuẩn hóa bắt buộc trong `ws_consumer.py`:**
+  - Giải mã gói tin JSON lồng nhau của **Binance WebSocket (`@kline_1m`)**:
     ```json
     {
       "e": "kline",
@@ -127,30 +209,67 @@ Hệ thống phân tách nghiêm ngặt 2 vai trò IAM độc lập để loại
       }
     }
     ```
-  - Chỉ thu nhận bản ghi khi nến 1 phút đã đóng (`k["x"] == True`), ánh xạ `k["t"]` (ms) sang `timestamp` UTC và gán `exchange="binance"`, `source="realtime"`, `priority=1`.
-  - Đối với Alpaca, chuẩn hóa `raw_symbol` về dạng gạch dưới (`BTC_USD`) qua `clean_raw_symbol(sym).replace("/", "_")` để khớp 100% với khóa `(exchange, raw_symbol, timestamp)` từ `confirmed/`.
+    Chỉ thu nhận khi nến 1 phút đã đóng (`k["x"] == True`), ánh xạ `k["t"]` (ms) sang `timestamp` UTC, gán `exchange="binance"`, `source="realtime"`, `priority=1`.
+  - Với **Alpaca**: xử lý cả nến sơ bộ (`T="b"` $\to$ `source="realtime"`, `priority=1`) lẫn nến đính chính trễ (`T="u"` $\to$ `source="correction"`, `priority=3`), chuẩn hóa `raw_symbol` dạng gạch dưới (`BTC/USD` $\to$ `BTC_USD`) khớp 100% với khóa `(exchange, raw_symbol, timestamp)` từ `confirmed/`.
+  - Kiểm định 7 quy tắc OHLCV ngay trước khi gom buffer, sau mỗi `FLUSH_INTERVAL_SEC` (`60` giây) đẩy file Parquet Snappy vào **`s3://<TEN_BUCKET>/bronze/rt_bars_landing/dt=YYYY-MM-DD/`** (không ghi trực tiếp vào Iceberg nhằm bảo toàn tuyệt đối kiến trúc Single Writer).
 
-### B. Cloud Silver Single-Writer Convergence Service (EMR Serverless / AWS Glue / ECS)
-- Kích hoạt bởi S3 Event Notification khi có file `_manifest.json` xuất hiện trong `s3://.../confirmed/`, hoặc định kỳ mỗi 5 phút.
-- Hợp nhất `bronze.rt_bars` (`priority IN (1, 3)`) + `confirmed/` (`priority = 2`) vào `silver.bars`, sau đó cập nhật `gold.dim_symbol`, `gold.agg_daily_crypto_ohlcv`, `gold.agg_daily_cross_exchange_spread` và bộ 7 Views phân tích (được đặc tả chi tiết tại **Mục 5** của tài liệu này).
+### B. Cloud Silver Single-Writer Convergence (`cloud/convergence/merge_silver_job.py` trên AWS Lambda)
+
+- Đóng gói bằng **AWS Lambda Container Image** ([`cloud/convergence/Dockerfile`](../../cloud/convergence/Dockerfile), Python 3.11 + `duckdb` + `pyarrow` + `pyiceberg[glue,s3fs]`, Memory `1024 MB`, Timeout `2 phút`) vì bộ thư viện vượt giới hạn 250 MB của Lambda ZIP/Layer.
+- **Cơ chế kích hoạt (Amazon EventBridge):**
+  - **Rule 1 (S3 Object Created):** Dùng `wildcard` để **chỉ** kích hoạt đúng tệp commit `_manifest.json` (tuyệt đối không dùng mảng `[prefix, suffix]` vì EventBridge hiểu là `OR`):
+    ```json
+    {
+      "source": ["aws.s3"],
+      "detail-type": ["Object Created"],
+      "detail": {
+        "bucket": { "name": ["YOUR_BUCKET_NAME"] },
+        "object": {
+          "key": [{ "wildcard": "confirmed/*_manifest.json" }]
+        }
+      }
+    }
+    ```
+  - **Rule 2 (Tùy chọn — Schedule `rate(5 minutes)`):** Gửi payload `{}` để Lambda định kỳ hút file từ `bronze/rt_bars_landing/` vào `crypto_bronze.rt_bars` và hợp nhất vào `crypto_silver.bars` giữa các chu kỳ 1 giờ của Local.
+- **Quy trình xử lý bên trong `merge_silver_job.py`:**
+  1. Đọc `_manifest.json`, xác thực mã băm **SHA-256** từng file `.parquet` trong `confirmed/` trước khi nạp.
+  2. Hút các file landing trong `bronze/rt_bars_landing/`, append bất biến vào `crypto_bronze.rt_bars`, sau đó xóa object landing đã xử lý.
+  3. Lọc 7 quy tắc OHLCV, tính biên ngày UTC `[day_start, day_end)`, đọc `crypto_silver.bars` đúng trong các phân vùng ngày đó và khử trùng lặp in-memory bằng DuckDB (`PARTITION BY exchange, raw_symbol, timestamp ORDER BY priority DESC, ingested_at DESC`).
+  4. Gọi `align_arrow_to_schema()` để đồng nhất kiểu `timestamp` UTC không timezone của Athena Iceberg DDL (`TimestampType`) với PyArrow (`timestamp[us, tz=UTC]`), rồi ghi đè nguyên tử các phân vùng ngày bị ảnh hưởng vào `crypto_silver.bars`.
+  5. Cập nhật lại các ngày bị ảnh hưởng trong `crypto_gold.agg_daily_crypto_ohlcv` và `crypto_gold.agg_daily_cross_exchange_spread`, đồng thời ghi log kết quả vào `crypto_ops.pipeline_audit`.
 
 ### C. Cold Bootstrap 1 Lần Duy Nhất Lên Cloud
-- Toàn bộ **104,657,836 dòng** lịch sử đã làm sạch trong Local `lakehouse.silver.bars` (`2,058` file Parquet theo ngày) sẽ được Cold Bootstrap 1 lần duy nhất lên Cloud `silver.bars` khi triển khai Phase 2 trước khi bật luồng Incremental `confirmed/`.
+
+- Toàn bộ **104,657,836 dòng** lịch sử đã làm sạch trong Local `lakehouse.silver.bars` (`2,058` file Parquet theo ngày) được Cold Bootstrap 1 lần duy nhất lên Cloud `crypto_silver.bars` (kèm tính toán ban đầu cho `crypto_gold.agg_daily_*`) trước khi bật luồng Incremental `confirmed/` nếu muốn truy vấn trọn vẹn lịch sử 2021–nay trên Athena.
 
 ---
 
-## 5. Đặc Tả DDL 7 Gold Analytical Views Trên Cloud (Reference DDL)
+## 5. Quy Ước Tên 2 Cấp & DDL 7 Gold Analytical Views Trên Amazon Athena
 
-Dưới đây là định nghĩa SQL DDL tham khảo của 7 Views phân tích phục vụ truy vấn nghiệp vụ và serving trên hạ tầng Cloud (AWS Athena / Spark SQL Catalog):
+### A. Quy Ước Tên Database & Bảng (Local Spark 3 Cấp vs. AWS Glue/Athena 2 Cấp)
+
+Trên **Amazon Athena / AWS Glue Data Catalog**, catalog mặc định là `AwsDataCatalog` nên toàn bộ truy vấn sử dụng định danh **2 cấp `<database>.<table>`** (bỏ tiền tố `lakehouse.` của Spark Local), đặt tiền tố `crypto_*` để tránh trùng tên trong tài khoản AWS dùng chung:
+
+| Tầng | Local (Spark / Iceberg REST) | Cloud (AWS Glue / Amazon Athena) | Partition Spec (Athena) |
+| :--- | :--- | :--- | :--- |
+| **Control Plane** | `lakehouse.ops.ingestion_manifest`<br>`lakehouse.ops.pipeline_audit` | `crypto_ops.ingestion_manifest`<br>`crypto_ops.pipeline_audit` | `day(processed_at)`<br>`day(created_at)` |
+| **Bronze** | `lakehouse.bronze.crypto_bars` | `crypto_bronze.rt_bars` | `day(timestamp)` |
+| **Silver** | `lakehouse.silver.bars` | `crypto_silver.bars` | `day(timestamp)` |
+| **Gold (Tables)** | *(Không có ở Local)* | `crypto_gold.dim_symbol`, `dim_date`,<br>`agg_daily_crypto_ohlcv`, `agg_daily_cross_exchange_spread` | `trade_date` *(cho 2 bảng `agg_daily_*`)* |
+| **Gold (Views)** | *(Không có ở Local)* | **7 Views** dưới đây | — |
+
+> **Single Source of Truth cho toàn bộ DDL 4 Database + 8 Bảng Iceberg + 7 Views:** Xem tệp thực thi chuẩn tại [`cloud/sql/01_athena_iceberg_ddl.sql`](../../cloud/sql/01_athena_iceberg_ddl.sql) *(chú ý: Athena Iceberg bắt buộc dùng `PARTITIONED BY (day(timestamp))` và `'table_type' = 'ICEBERG'`, không dùng `days(timestamp)` của Spark)*.
+
+### B. DDL 7 Gold Analytical Views (Chuẩn 2 Cấp Chạy Trực Tiếp Trên Amazon Athena Engine v3)
 
 ```sql
 -- ==============================================================================
--- Cloud Gold Analytics & Reporting Views (Reference DDL)
--- Database: lakehouse.gold
+-- Cloud Gold Analytics & Reporting Views (Amazon Athena Engine v3 — 2-Level DDL)
+-- Database: crypto_gold
 -- ==============================================================================
 
 -- 1. Daily Aggregated OHLCV Serving View
-CREATE OR REPLACE VIEW lakehouse.gold.v_daily_crypto_ohlcv AS
+CREATE OR REPLACE VIEW crypto_gold.v_daily_crypto_ohlcv AS
 SELECT
     exchange,
     canonical_symbol,
@@ -165,10 +284,10 @@ SELECT
     total_trades,
     minute_bars_count,
     last_updated_at
-FROM lakehouse.gold.agg_daily_crypto_ohlcv;
+FROM crypto_gold.agg_daily_crypto_ohlcv;
 
--- 2. Hourly Aggregated OHLCV Rollup per Exchange (Backed by converged Cloud silver.bars)
-CREATE OR REPLACE VIEW lakehouse.gold.v_hourly_crypto_ohlcv AS
+-- 2. Hourly Aggregated OHLCV Rollup per Exchange (Backed by converged Cloud Silver)
+CREATE OR REPLACE VIEW crypto_gold.v_hourly_crypto_ohlcv AS
 SELECT
     exchange,
     canonical_symbol,
@@ -182,11 +301,11 @@ SELECT
     sum(volume) AS total_volume,
     sum(trade_count) AS total_trades,
     count(*) AS minute_bars_count
-FROM lakehouse.silver.bars
+FROM crypto_silver.bars
 GROUP BY exchange, canonical_symbol, base_currency, quote_currency, date_trunc('hour', timestamp);
 
 -- 3. Daily Cross-Exchange Comparison View
-CREATE OR REPLACE VIEW lakehouse.gold.v_cross_exchange_daily_spread AS
+CREATE OR REPLACE VIEW crypto_gold.v_cross_exchange_daily_spread AS
 SELECT
     base_currency,
     trade_date,
@@ -197,14 +316,15 @@ SELECT
     spread_abs,
     spread_pct,
     last_updated_at
-FROM lakehouse.gold.agg_daily_cross_exchange_spread;
+FROM crypto_gold.agg_daily_cross_exchange_spread;
 
--- 4. Backwards compatibility alias for daily cross exchange
-CREATE OR REPLACE VIEW lakehouse.gold.v_cross_exchange_comparison AS
-SELECT * FROM lakehouse.gold.v_cross_exchange_daily_spread;
+-- 4. Backwards Compatibility Alias for Daily Cross Exchange
+CREATE OR REPLACE VIEW crypto_gold.v_cross_exchange_comparison AS
+SELECT *
+FROM crypto_gold.v_cross_exchange_daily_spread;
 
--- 5. Pipeline Audit Summary (Backed by Control Plane lakehouse.ops.pipeline_audit)
-CREATE OR REPLACE VIEW lakehouse.gold.v_pipeline_audit_summary AS
+-- 5. Pipeline Audit Summary (Backed by Control Plane crypto_ops.pipeline_audit)
+CREATE OR REPLACE VIEW crypto_gold.v_pipeline_audit_summary AS
 SELECT
     dag_id,
     step_name,
@@ -212,11 +332,11 @@ SELECT
     count(*) AS run_count,
     sum(records_processed) AS total_records_processed,
     max(created_at) AS last_run_at
-FROM lakehouse.ops.pipeline_audit
+FROM crypto_ops.pipeline_audit
 GROUP BY dag_id, step_name, status;
 
--- 6. Fiat & Stablecoin Reference Rates (USDT, USDC Peg Monitoring from converged silver.bars)
-CREATE OR REPLACE VIEW lakehouse.gold.v_fiat_stablecoin_rates AS
+-- 6. Fiat & Stablecoin Reference Rates (USDT-USD, USDC-USD Peg Monitoring)
+CREATE OR REPLACE VIEW crypto_gold.v_fiat_stablecoin_rates AS
 SELECT
     timestamp,
     exchange,
@@ -228,11 +348,11 @@ SELECT
     volume,
     trade_count,
     ingested_at AS last_updated_at
-FROM lakehouse.silver.bars
+FROM crypto_silver.bars
 WHERE canonical_symbol IN ('USDT-USD', 'USDC-USD');
 
--- 7. Daily Normalized Cross-Exchange Spread (Fast Analytical Serving from Materialized Aggregates)
-CREATE OR REPLACE VIEW lakehouse.gold.v_daily_cross_exchange_normalized_spread AS
+-- 7. Daily Normalized Cross-Exchange Spread (Adjusted by USDT/USD FX Rate)
+CREATE OR REPLACE VIEW crypto_gold.v_daily_cross_exchange_normalized_spread AS
 SELECT
     s.base_currency,
     s.trade_date,
@@ -245,11 +365,13 @@ SELECT
     round(s.alpaca_close - (s.binance_close * coalesce(r.rate_to_usd, 1.0)), 4) AS normalized_spread_abs,
     round(((s.alpaca_close - (s.binance_close * coalesce(r.rate_to_usd, 1.0))) / (s.binance_close * coalesce(r.rate_to_usd, 1.0))) * 100, 4) AS normalized_spread_pct,
     s.last_updated_at
-FROM lakehouse.gold.agg_daily_cross_exchange_spread s
+FROM crypto_gold.agg_daily_cross_exchange_spread s
 LEFT JOIN (
-    SELECT trade_date, close_price AS rate_to_usd
-    FROM lakehouse.gold.agg_daily_crypto_ohlcv
+    SELECT
+        trade_date,
+        close_price AS rate_to_usd
+    FROM crypto_gold.agg_daily_crypto_ohlcv
     WHERE canonical_symbol = 'USDT-USD'
 ) r
-  ON r.trade_date = s.trade_date;
+    ON r.trade_date = s.trade_date;
 ```

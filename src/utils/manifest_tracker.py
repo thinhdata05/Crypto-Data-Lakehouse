@@ -1,10 +1,7 @@
 """
-Source Ingestion Manifest & Checkpointing Tracker.
-
-Tracks lineage and processing checkpoints for raw source files:
-- Persists to `lakehouse.ops.ingestion_manifest` (Control Plane namespace).
-- Computes SHA-256 hashes to guarantee data integrity.
-- Enables idempotent replays and skipping of already-processed source batches.
+Theo dõi và ghi nhận thông tin kiểm soát nguồn gốc (Manifest Tracking).
+Lưu trữ thông tin vào bảng ops.ingestion_manifest (Control Plane)
+dựa trên mã băm SHA-256 để đảm bảo tính lũy kế (idempotent replay).
 """
 
 from __future__ import annotations
@@ -23,7 +20,7 @@ MANIFEST_TABLE_NAME = "ops.ingestion_manifest"
 
 
 def compute_file_sha256(filepath: str, block_size: int = 65536) -> str:
-    """Computes SHA-256 hash of a file on disk."""
+    """Tính toán mã băm SHA-256 của file trên đĩa."""
     hasher = hashlib.sha256()
     try:
         with open(filepath, "rb") as f:
@@ -35,6 +32,7 @@ def compute_file_sha256(filepath: str, block_size: int = 65536) -> str:
 
 
 def get_catalog():
+    # Khởi tạo kết nối PyIceberg Catalog
     rest_uri = os.getenv("ICEBERG_REST_URI", "http://rest:8181")
     s3_endpoint = os.getenv("MINIO_ENDPOINT", "http://minio:9000")
     s3_access_key = os.getenv("AWS_ACCESS_KEY_ID", "admin")
@@ -53,7 +51,7 @@ def get_catalog():
 
 
 def load_ingested_file_hashes(catalog) -> set[str]:
-    """Loads all recorded file_hash fingerprints from ops.ingestion_manifest in a single scan."""
+    """Tải toàn bộ danh sách mã băm file đã nạp từ ops.ingestion_manifest."""
     try:
         manifest_tbl = catalog.load_table(MANIFEST_TABLE_NAME)
         if not manifest_tbl.current_snapshot():
@@ -68,7 +66,7 @@ def load_ingested_file_hashes(catalog) -> set[str]:
 
 
 def record_manifest_batch(catalog, entries: list[dict[str, Any]]) -> None:
-    """Records a batch of ingestion/processing checkpoints in ops.ingestion_manifest in 1 atomic commit."""
+    """Ghi một lô bản ghi điểm kiểm soát vào ops.ingestion_manifest trong 1 commit."""
     if not entries:
         return
     try:
@@ -102,7 +100,7 @@ def record_manifest_batch(catalog, entries: list[dict[str, Any]]) -> None:
         record_tbl = pa.Table.from_pylist(normalized_entries, schema=target_schema)
         manifest_tbl.append(record_tbl)
     except Exception as e:
-        print(f"[WARN] Failed to write manifest batch ({len(entries)} entries): {e}", file=sys.stderr)
+        print(f"[CẢNH BÁO] Không thể ghi manifest batch ({len(entries)} bản ghi): {e}", file=sys.stderr)
 
 
 def record_manifest_entry(
@@ -117,7 +115,7 @@ def record_manifest_entry(
     max_timestamp: datetime | None,
     status: str = "INGESTED_BRONZE",
 ) -> None:
-    """Records a single ingestion/processing checkpoint in ops.ingestion_manifest."""
+    """Ghi một bản ghi điểm kiểm soát đơn lẻ vào ops.ingestion_manifest."""
     record_manifest_batch(
         catalog,
         [
@@ -138,7 +136,7 @@ def record_manifest_entry(
 
 
 def is_file_already_ingested(catalog, source_file: str, file_hash: str) -> bool:
-    """Checks if a source file with matching content hash has already been recorded in the manifest."""
+    """Kiểm tra xem file nguồn có mã băm tương ứng đã được ghi nhận trong manifest chưa."""
     try:
         manifest_tbl = catalog.load_table(MANIFEST_TABLE_NAME)
         if not manifest_tbl.current_snapshot():

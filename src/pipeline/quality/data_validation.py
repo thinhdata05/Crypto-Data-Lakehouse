@@ -1,13 +1,12 @@
 """
-Data Quality & Integrity Validation for Multi-Exchange Lakehouse Iceberg Tables.
-Validates:
-1. Zero duplicate (exchange, raw_symbol, timestamp) business keys in authoritative Silver (`silver.bars`).
-2. Market sanity: High >= Low, High >= Open, High >= Close, Low <= Open, Low <= Close, positive prices, non-negative volumes.
-3. Multi-exchange integrity: Both Alpaca and Binance records exist independently.
-4. Metric counts across Bronze (`bronze.crypto_bars`), Silver (`silver.bars`), and Ops Manifest (`ops.ingestion_manifest`).
-Uses Partition-Aligned Quarterly Window Scans (`[YYYY-Q1..Q4)`) with column projection so each daily Parquet file is scanned once
-while keeping Peak RAM < 500 MB.
-Logs audit metrics into `lakehouse.ops.pipeline_audit`.
+Kiểm định chất lượng và tính toàn vẹn dữ liệu cho các bảng Iceberg đa sàn.
+Kiểm tra:
+1. Không trùng lặp khóa nghiệp vụ (exchange, raw_symbol, timestamp) trong Silver (silver.bars).
+2. 7 quy tắc toán học OHLCV: High >= Low/Open/Close, Low <= Open/Close, giá dương, khối lượng >= 0.
+3. Tính độc lập đa sàn: dữ liệu cả Alpaca và Binance cùng tồn tại độc lập.
+4. Đối soát số lượng bản ghi giữa Bronze (bronze.crypto_bars), Silver (silver.bars) và ops.ingestion_manifest.
+Quét theo từng Quý (PARTITIONED BY days(timestamp)) với column projection để giữ RAM < 500 MB
+và ghi nhật ký kiểm định vào lakehouse.ops.pipeline_audit.
 """
 
 from __future__ import annotations

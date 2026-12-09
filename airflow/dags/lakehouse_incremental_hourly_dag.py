@@ -1,9 +1,8 @@
 """
-Airflow DAG: Lakehouse Incremental Hourly Producer (Phase 2 Hybrid Option 1).
-Runs periodically every hour to fetch REST API bars (Alpaca & Binance, priority=2),
-reconcile into Local Silver (`lakehouse.silver.bars`),
-and publish immutable Parquet slices + `_manifest.json` to `confirmed/` for Cloud Silver convergence.
-Local stops at Silver (`silver.bars`); Gold is materialized exclusively on Cloud (Single Source of Truth).
+Airflow DAG: Đồng bộ gia tăng hàng giờ (Phase 2 Hybrid — Local Producer Option 1).
+Chạy định kỳ mỗi giờ để lấy nến REST API (Alpaca & Binance, priority=2),
+đối soát vào Silver (lakehouse.silver.bars) và xuất bản Parquet kèm _manifest.json sang confirmed/.
+Local dừng tại Silver (silver.bars); tầng Gold chỉ được tạo trên Cloud.
 """
 
 from datetime import datetime, timedelta, timezone
@@ -44,7 +43,7 @@ def build_hourly_window(**context) -> dict:
 with DAG(
     dag_id="lakehouse_incremental_hourly",
     default_args=default_args,
-    schedule="0 * * * *",  # Hourly schedule
+    schedule="0 * * * *",  # Lịch chạy mỗi giờ
     catchup=False,
     max_active_runs=1,
     tags=["lakehouse", "iceberg", "incremental", "hourly"],

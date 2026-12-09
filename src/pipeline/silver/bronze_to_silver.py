@@ -1,12 +1,7 @@
 """
-Zero-JVM Pipeline Job: Bronze Iceberg Table -> Silver Iceberg Table (PyIceberg + DuckDB).
-Cleanses, types, validates 7-rule OHLCV sanity, dynamically resolves priority (3 > 2 > 1)
-from source/priority columns, and deduplicates within each (exchange, raw_symbol, timestamp)
-before writing directly to the authoritative Silver table (`lakehouse.silver.bars`).
-Uses Partition-Aligned Monthly Window streaming (`[YYYY-MM-01, YYYY-(MM+1)-01)`)
-so each UTC day partition is read once and written once as a single coalesced Parquet file (~2,055 files total
-instead of 84,149 small per-symbol files), keeping Peak RAM < 800 MB with zero JVM heap pressure.
-Logs checkpoints to `lakehouse.ops.ingestion_manifest` and audit telemetry to `lakehouse.ops.pipeline_audit`.
+Luồng chuyển đổi dữ liệu: Bronze Iceberg -> Silver Iceberg (PyIceberg + DuckDB).
+Làm sạch, kiểm định 7 quy tắc OHLCV, gán ưu tiên (3 > 2 > 1) và khử trùng lặp
+theo khóa (exchange, raw_symbol, timestamp) với streaming theo Tháng qua DuckDB.
 """
 
 from __future__ import annotations
@@ -39,11 +34,7 @@ def _to_arrow_table(duck_rel) -> pa.Table:
 
 
 def transform_bronze_batch_to_silver(duck_con: duckdb.DuckDBPyConnection, arr: pa.Table) -> pa.Table:
-    """
-    Cleanses an Arrow batch from Bronze, dynamically resolves intra-exchange priority (3 > 2 > 1),
-    enforces the 7-condition OHLCV mathematical sanity predicate, and deduplicates by
-    (exchange, raw_symbol, timestamp) ordered by priority DESC, ingested_at DESC.
-    """
+    """Làm sạch, gán ưu tiên 3 > 2 > 1, kiểm tra 7 quy tắc OHLCV và khử trùng lặp."""
     has_priority_col = "priority" in arr.schema.names
     priority_expr = (
         f"COALESCE(CAST(priority AS INTEGER), {SOURCE_TO_PRIORITY_SQL_CASE})"
@@ -91,31 +82,16 @@ def transform_bronze_batch_to_silver(duck_con: duckdb.DuckDBPyConnection, arr: p
 
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Bronze to Silver Iceberg Transformation")
-    parser.add_argument(
-        "--source-table",
-        default="bronze.crypto_bars",
-        help="Source Iceberg Bronze table name (default: bronze.crypto_bars)",
-    )
-    parser.add_argument(
-        "--target-table",
-        default="silver.bars",
-        help="Target Iceberg Silver table name (default: silver.bars)",
-    )
-    parser.add_argument(
-        "--batch-id",
-        default=None,
-        help="Optional batch filter",
-    )
-    parser.add_argument(
-        "--force-overwrite",
-        action="store_true",
-        help="Force overwrite of existing monthly windows in Silver (default: True when --batch-id is incremental, False on resume)",
-    )
+    parser = argparse.ArgumentParser(description="Chuyển đổi dữ liệu từ Bronze sang Silver Iceberg")
+    parser.add_argument("--source-table", default="bronze.crypto_bars", help="Bảng nguồn Bronze")
+    parser.add_argument("--target-table", default="silver.bars", help="Bảng đích Silver")
+    parser.add_argument("--batch-id", default=None, help="Mã định danh đợt xử lý")
+    parser.add_argument("--force-overwrite", action="store_true", help="Ghi đè lại các tháng đã có trong Silver")
     return parser.parse_args()
 
 
 def get_catalog():
+    # Khởi tạo kết nối PyIceberg Catalog
     rest_uri = os.getenv("ICEBERG_REST_URI", "http://rest:8181")
     s3_endpoint = os.getenv("MINIO_ENDPOINT", "http://minio:9000")
     s3_access_key = os.getenv("AWS_ACCESS_KEY_ID", "admin")
@@ -134,10 +110,7 @@ def get_catalog():
 
 
 def generate_monthly_windows(start_year: int = 2021, end_year: int | None = None) -> list[tuple[str, str, str]]:
-    """
-    Generates Monthly UTC windows [(label, start_iso, end_iso), ...] from start_year to end_year.
-    Aligns strictly with PARTITIONED BY (days(timestamp)) while keeping each window <= 1.8M rows (< 800 MB RAM).
-    """
+    """Tạo danh sách cửa sổ tháng [(nhãn, bắt đầu, kết thúc), ...] từ start_year đến end_year."""
     if end_year is None:
         end_year = datetime.now(timezone.utc).year
     windows = []
@@ -164,9 +137,9 @@ def main() -> None:
 
     batch_id = args.batch_id or str(uuid.uuid4())
 
-    print(f"[{datetime.now(timezone.utc).isoformat()}] Starting Bronze -> Silver transformation (Monthly Partition-Aligned)...")
-    print(f"Reading Bronze: {source_table_name}")
-    print(f"Writing Silver: {target_table_name}")
+    print(f"[{datetime.now(timezone.utc).isoformat()}] Bắt đầu làm sạch Bronze -> Silver...")
+    print(f"Bảng nguồn Bronze: {source_table_name}")
+    print(f"Bảng đích Silver: {target_table_name}")
 
     catalog = get_catalog()
     source_tbl = catalog.load_table(source_table_name)
@@ -189,7 +162,7 @@ def main() -> None:
             LessThan("timestamp", w_end),
         )
 
-        # Check if target Silver already has data for this monthly window
+        # Kiểm tra dữ liệu đã tồn tại trong Silver hay chưa
         write_filter = (
             And(window_filter, EqualTo("batch_id", args.batch_id))
             if args.batch_id
@@ -205,11 +178,12 @@ def main() -> None:
         except Exception:
             existing_count = 0
 
+        # Bỏ qua tháng đã xử lý nếu không có cờ force-overwrite
         if existing_count > 0 and not args.force_overwrite:
             total_cleansed += existing_count
             print(
-                f"[Month {idx}/{len(windows)}: {w_label}] Skipped {existing_count:,} already-cleansed rows in Silver "
-                f"(running total: {total_cleansed:,})"
+                f"[{idx}/{len(windows)}: {w_label}] Bỏ qua {existing_count:,} dòng đã có trong Silver "
+                f"(Tổng tích lũy: {total_cleansed:,})"
             )
             continue
 
@@ -233,7 +207,7 @@ def main() -> None:
         dropped_count = raw_count - clean_count
         clean_arr = clean_arr.cast(target_schema)
 
-        # Accumulate per-symbol stats for manifest checkpointing
+        # Thống kê số lượng dòng theo symbol để lưu manifest
         duck_con.register("win_clean", clean_arr)
         sym_rows = duck_con.execute(
             "SELECT exchange, raw_symbol, COUNT(*) AS cnt, MIN(timestamp) AS min_ts, MAX(timestamp) AS max_ts "
@@ -251,26 +225,27 @@ def main() -> None:
                 if max_ts > symbol_stats[key]["max_ts"]:
                     symbol_stats[key]["max_ts"] = max_ts
 
+        # Ghi đè (khi chạy lại) hoặc nạp thêm mới
         if existing_count > 0:
             target_tbl.overwrite(clean_arr, overwrite_filter=write_filter)
-            action_desc = "Overwrote (Idempotent Replay)"
+            action_desc = "Ghi đè"
         else:
             target_tbl.append(clean_arr)
-            action_desc = "Appended (Initial Load)"
+            action_desc = "Nạp mới"
 
         total_cleansed += clean_count
         elapsed = time.time() - t0
-        drop_msg = f" (filtered {dropped_count:,} invalid/dup)" if dropped_count > 0 else ""
+        drop_msg = f" (đã lọc {dropped_count:,} dòng lỗi/trùng)" if dropped_count > 0 else ""
         print(
-            f"[Month {idx}/{len(windows)}: {w_label}] {action_desc} {clean_count:,} rows "
-            f"across {len(sym_rows)} symbols in {elapsed:.1f}s{drop_msg} (running total: {total_cleansed:,})"
+            f"[{idx}/{len(windows)}: {w_label}] {action_desc} {clean_count:,} dòng "
+            f"trên {len(sym_rows)} mã trong {elapsed:.1f}s{drop_msg} (Tổng tích lũy: {total_cleansed:,})"
         )
 
         del clean_arr
         gc.collect()
         pa.default_memory_pool().release_unused()
 
-    # Record per-symbol Silver processing checkpoints in ops.ingestion_manifest
+    # Ghi nhận checkpoint vào ops.ingestion_manifest
     if symbol_stats:
         now_utc = datetime.now(timezone.utc)
         manifest_entries = [
@@ -292,12 +267,11 @@ def main() -> None:
 
     total_elapsed = time.time() - t_start
     print(
-        f"\n[{datetime.now(timezone.utc).isoformat()}] Successfully cleansed and wrote {total_cleansed:,} "
-        f"Silver records to {target_table_name} in {total_elapsed:.1f}s "
-        f"({total_cleansed / max(total_elapsed, 1):,.0f} rows/s)."
+        f"\n[{datetime.now(timezone.utc).isoformat()}] Hoàn tất làm sạch và ghi {total_cleansed:,} dòng "
+        f"vào Silver trong {total_elapsed:.1f}s ({total_cleansed / max(total_elapsed, 1):,.0f} dòng/s)."
     )
 
-    # Record pipeline audit in ops.pipeline_audit
+    # Ghi nhận kết quả vào ops.pipeline_audit
     if total_cleansed > 0:
         try:
             audit_table = catalog.load_table("ops.pipeline_audit")
@@ -310,16 +284,16 @@ def main() -> None:
                     "status": ["SUCCESS"],
                     "records_processed": [total_cleansed],
                     "details": [
-                        f"Cleansed & deduplicated {total_cleansed:,} records into {target_table_name} in {total_elapsed:.1f}s"
+                        f"Làm sạch & khử trùng lặp {total_cleansed:,} dòng vào {target_table_name} trong {total_elapsed:.1f}s"
                     ],
                     "created_at": [now_utc],
                 },
                 schema=audit_table.schema().as_arrow(),
             )
             audit_table.append(audit_record)
-            print(f"Logged SUCCESS in lakehouse.ops.pipeline_audit for batch {batch_id}.")
+            print(f"Đã ghi nhận kiểm toán SUCCESS vào lakehouse.ops.pipeline_audit cho batch {batch_id}.")
         except Exception as e:
-            print(f"Warning: Failed to log audit record: {e}", file=sys.stderr)
+            print(f"Cảnh báo: Không thể ghi nhật ký audit: {e}", file=sys.stderr)
 
 
 if __name__ == "__main__":

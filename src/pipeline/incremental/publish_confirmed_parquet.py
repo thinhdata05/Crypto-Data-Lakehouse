@@ -1,14 +1,9 @@
 """
-Local Curated Silver -> Confirmed Parquet & _manifest.json Publisher.
-
-Implements the Local Producer boundary of Phase 2 Hybrid Architecture (Option 1):
-- Queries newly reconciled rows from Local Curated Silver (`lakehouse.silver.curated_crypto_bars`)
-  within the bounded `[window_start, window_end)` interval.
-- Exports immutable per-exchange Parquet files (`alpaca_bars.parquet`, `binance_bars.parquet`)
-  with `priority = 2` preserved.
-- Computes per-file SHA-256 checksums, record counts, and min/max timestamps.
-- Writes `_manifest.json` LAST as the atomic commit marker for Cloud Silver Single-Writer convergence.
-- Enforces idempotency: re-running for the same `batch_id` verifies existing SHA-256 checksums and skips.
+Xuất bản lát cắt Parquet đã đối soát từ Local Silver kèm _manifest.json (Local Producer Option 1):
+- Truy vấn dữ liệu mới trong khoảng [window_start, window_end) từ Silver.
+- Xuất file Parquet bất biến theo từng sàn (alpaca_bars.parquet, binance_bars.parquet) với priority = 2.
+- Tính checksum SHA-256 từng file, số dòng, min/max timestamp và ghi _manifest.json sau cùng làm commit marker.
+- Đảm bảo idempotency: chạy lại cùng batch_id sẽ kiểm tra SHA-256 (cả Local và S3) và bỏ qua hoặc resume upload.
 """
 
 from __future__ import annotations
@@ -32,7 +27,7 @@ import pyarrow.parquet as pq
 try:
     from pyiceberg.catalog import load_catalog
     from pyiceberg.expressions import And, EqualTo, GreaterThanOrEqual, LessThan, Or
-except ImportError:  # pragma: no cover - optional on host without pyiceberg
+except ImportError:  # Tùy chọn trên máy host chưa cài pyiceberg
     load_catalog = None
     And = EqualTo = GreaterThanOrEqual = LessThan = Or = None
 
@@ -44,7 +39,7 @@ def _to_arrow_table(duck_rel) -> pa.Table:
 
 
 def compute_file_sha256(file_path: str) -> str:
-    """Computes hex SHA-256 digest of a file in 1MB chunks."""
+    """Tính mã băm SHA-256 dạng hex của file theo từng khối 1MB."""
     h = hashlib.sha256()
     with open(file_path, "rb") as f:
         while True:
@@ -56,7 +51,7 @@ def compute_file_sha256(file_path: str) -> str:
 
 
 def write_json_atomic(target_path: str, data: Dict[str, Any]) -> None:
-    """Writes JSON payload to a temporary file and atomically renames it to target_path."""
+    """Ghi nội dung JSON ra file tạm rồi đổi tên nguyên tử sang target_path."""
     tmp_path = f"{target_path}.tmp_{uuid.uuid4().hex[:8]}"
     with open(tmp_path, "w", encoding="utf-8") as f:
         json.dump(data, f, indent=2)
@@ -67,8 +62,8 @@ def write_json_atomic(target_path: str, data: Dict[str, Any]) -> None:
 
 def get_s3_filesystem(s3_uri: Optional[str] = None) -> S3FileSystem:
     """
-    Constructs an authenticated PyArrow S3FileSystem using standard environment configurations.
-    Reads credentials from CLOUD_AWS_* or AWS_* variables without hardcoded secrets.
+    Khởi tạo PyArrow S3FileSystem xác thực qua biến môi trường (CLOUD_AWS_* hoặc AWS_*),
+    không hardcode thông tin mật.
     """
     access_key = os.getenv("CLOUD_AWS_ACCESS_KEY_ID") or os.getenv("AWS_ACCESS_KEY_ID")
     secret_key = os.getenv("CLOUD_AWS_SECRET_ACCESS_KEY") or os.getenv("AWS_SECRET_ACCESS_KEY")
@@ -106,8 +101,8 @@ def upload_batch_to_s3(
     max_retries: int = 3,
 ) -> Dict[str, Any]:
     """
-    Uploads confirmed Parquet files to Cloud S3 first, verifies byte checksums,
-    and publishes _manifest.json as the final commit marker.
+    Tải các file Parquet lên Cloud S3 trước, xác minh kích thước & SHA-256,
+    sau đó mới ghi _manifest.json làm điểm commit cuối cùng.
     """
     parsed = urllib.parse.urlsplit(s3_base_uri)
     bucket = parsed.netloc
@@ -116,7 +111,7 @@ def upload_batch_to_s3(
     s3_fs = get_s3_filesystem(s3_base_uri)
     batch_id = manifest_data["batch_id"]
 
-    # Step 1: Upload and verify all Parquet data files
+    # Bước 1: Tải lên và xác minh toàn bộ file dữ liệu Parquet
     updated_files: List[Dict[str, Any]] = []
     for f_entry in manifest_data.get("files", []):
         filename = f_entry["filename"]
@@ -129,7 +124,7 @@ def upload_batch_to_s3(
         s3_key_path = f"{bucket}/{prefix}/batch_id={batch_id}/{filename}" if prefix else f"{bucket}/batch_id={batch_id}/{filename}"
         s3_full_uri = f"s3://{bucket}/{prefix}/batch_id={batch_id}/{filename}" if prefix else f"s3://{bucket}/batch_id={batch_id}/{filename}"
 
-        # Upload with retry loop
+        # Vòng lặp tải lên có thử lại (retry)
         uploaded = False
         last_err: Optional[Exception] = None
         for attempt in range(1, max_retries + 1):
@@ -142,14 +137,14 @@ def upload_batch_to_s3(
                                 break
                             f_out.write(chunk)
 
-                # Verify uploaded file size
+                # Kiểm tra kích thước file đã tải lên
                 info = s3_fs.get_file_info(s3_key_path)
                 if info.type != FileType.File or info.size != file_size:
                     raise IOError(
                         f"Size mismatch on S3 for {s3_key_path}: expected {file_size} bytes, got {info.size}"
                     )
 
-                # Stream remote object back from S3 to verify SHA-256 byte checksum
+                # Đọc lại từ S3 để đối chiếu checksum SHA-256 từng byte
                 remote_h = hashlib.sha256()
                 with s3_fs.open_input_stream(s3_key_path) as s3_in:
                     while True:
@@ -179,7 +174,7 @@ def upload_batch_to_s3(
         f_copy["sha256"] = expected_sha256
         updated_files.append(f_copy)
 
-    # Step 2: Upload _manifest.json LAST as the atomic commit marker
+    # Bước 2: Tải _manifest.json sau cùng làm điểm commit nguyên tử
     manifest_data["files"] = updated_files
     manifest_data["s3_confirmed_uri"] = (
         f"s3://{bucket}/{prefix}/batch_id={batch_id}/_manifest.json"
@@ -217,7 +212,7 @@ def upload_batch_to_s3(
             f"Failed to commit _manifest.json to S3 after {max_retries} attempts: {last_err}"
         )
 
-    # Only commit updated S3 metadata to local manifest AFTER remote manifest successfully verified
+    # Chỉ cập nhật metadata S3 vào manifest cục bộ SAU KHI đã xác minh manifest trên S3 thành công
     local_manifest_path = os.path.join(batch_dir, "_manifest.json")
     write_json_atomic(local_manifest_path, manifest_data)
 
@@ -226,7 +221,7 @@ def upload_batch_to_s3(
 
 
 def default_confirmed_dir() -> str:
-    """Resolves default local/mounted directory for confirmed Parquet slices."""
+    """Xác định thư mục mặc định lưu các lát cắt Parquet đã đối soát."""
     env_dir = os.getenv("CONFIRMED_PARQUET_DIR")
     if env_dir:
         return env_dir
@@ -267,7 +262,7 @@ def publish_confirmed_slice(
     upload_to_s3: bool = False,
 ) -> Dict[str, Any]:
     """
-    Writes immutable per-exchange Parquet files and atomic `_manifest.json` for a reconciled window slice.
+    Ghi các file Parquet bất biến theo từng sàn và file _manifest.json nguyên tử cho lát cắt dữ liệu.
     """
     base_dir = output_base_dir or default_confirmed_dir()
     batch_dir = os.path.join(base_dir, f"batch_id={batch_id}")
@@ -280,11 +275,11 @@ def publish_confirmed_slice(
         and os.getenv("CLOUD_UPLOAD_CONFIRMED", "").lower() in ("1", "true", "yes")
     )
 
-    # Idempotency and crash-recovery check:
-    # If local _manifest.json and Parquets are valid:
-    # - If local handoff only (should_upload_s3=False): skip rewrite.
-    # - If Cloud upload requested (should_upload_s3=True): verify remote S3 status before skipping.
-    #   If remote S3 is missing or incomplete, resume/retry S3 upload without premature local skip!
+    # Kiểm tra idempotency và khôi phục khi lỗi giữa chừng:
+    # Nếu _manifest.json và các file Parquet cục bộ đều hợp lệ:
+    # - Nếu chỉ xuất bản Local (should_upload_s3=False): bỏ qua ghi lại.
+    # - Nếu có yêu cầu đẩy lên Cloud (should_upload_s3=True): kiểm tra S3 trước khi bỏ qua;
+    #   nếu S3 còn thiếu hoặc lỗi thì tự động resume upload thay vì bỏ qua sớm.
     if os.path.exists(manifest_path):
         try:
             with open(manifest_path, "r", encoding="utf-8") as mf:
@@ -304,7 +299,7 @@ def publish_confirmed_slice(
                     )
                     return existing_manifest
 
-                # Verify remote S3 batch status before skipping
+                # Kiểm tra trạng thái batch trên S3 trước khi bỏ qua
                 parsed = urllib.parse.urlsplit(s3_base_uri)
                 bucket = parsed.netloc
                 prefix = parsed.path.lstrip("/").rstrip("/")
@@ -314,7 +309,7 @@ def publish_confirmed_slice(
                 m_info = s3_fs.get_file_info(s3_manifest_key)
                 if m_info.type == FileType.File and m_info.size > 0:
                     try:
-                        # Read and verify remote manifest metadata
+                        # Đọc và xác minh metadata của manifest trên S3
                         with s3_fs.open_input_stream(s3_manifest_key) as m_in:
                             remote_manifest = json.loads(m_in.read().decode("utf-8"))
 
@@ -325,28 +320,28 @@ def publish_confirmed_slice(
                         )
 
                         if remote_all_valid:
-                            # Map remote manifest files by filename for SHA-256 metadata check
+                            # Lập bản đồ file trên S3 theo tên để đối chiếu SHA-256
                             remote_file_map = {f["filename"]: f for f in remote_manifest.get("files", [])}
 
-                            # Cryptographically verify each remote file: size, metadata SHA-256, and remote object byte hash
+                            # Xác minh từng file trên S3: kích thước, SHA-256 trong manifest và SHA-256 thực tế của object
                             for f_entry in existing_manifest.get("files", []):
                                 fn = f_entry["filename"]
                                 local_p = os.path.join(batch_dir, fn)
                                 k_path = f"{bucket}/{prefix}/batch_id={batch_id}/{fn}" if prefix else f"{bucket}/batch_id={batch_id}/{fn}"
                                 k_info = s3_fs.get_file_info(k_path)
 
-                                # 1. Exact byte size check
+                                # 1. Kiểm tra chính xác kích thước byte
                                 if k_info.type != FileType.File or k_info.size != os.path.getsize(local_p):
                                     remote_all_valid = False
                                     break
 
-                                # 2. Manifest metadata SHA-256 check
+                                # 2. Kiểm tra SHA-256 trong metadata manifest
                                 r_entry = remote_file_map.get(fn)
                                 if not r_entry or r_entry.get("sha256") != f_entry.get("sha256"):
                                     remote_all_valid = False
                                     break
 
-                                # 3. Direct remote object byte SHA-256 stream verification
+                                # 3. Xác minh trực tiếp SHA-256 từng byte của object trên S3
                                 r_h = hashlib.sha256()
                                 with s3_fs.open_input_stream(k_path) as s3_in:
                                     while True:
@@ -368,7 +363,7 @@ def publish_confirmed_slice(
                     except Exception:
                         remote_all_valid = False
 
-                # Local valid but S3 missing/incomplete: resume upload!
+                # Local hợp lệ nhưng S3 bị thiếu/chưa hoàn tất: tiếp tục tải lên S3!
                 print(
                     f"[RETRY RESUME] Confirmed batch '{batch_id}' valid locally but missing/incomplete on S3. "
                     f"Resuming upload to {s3_base_uri}..."
@@ -449,7 +444,7 @@ def publish_confirmed_slice(
         min_ts = stats[0].isoformat() if hasattr(stats[0], "isoformat") else str(stats[0])
         max_ts = stats[1].isoformat() if hasattr(stats[1], "isoformat") else str(stats[1])
 
-        # Local output path is authoritative local handoff path
+        # Đường dẫn đầu ra cục bộ là nơi bàn giao chuẩn tại Local
         files_meta.append(
             {
                 "filename": filename,
@@ -474,10 +469,10 @@ def publish_confirmed_slice(
         "files": files_meta,
     }
 
-    # Write local _manifest.json atomically (temp file + os.replace)
+    # Ghi _manifest.json cục bộ nguyên tử (file tạm + os.replace)
     write_json_atomic(manifest_path, manifest_data)
 
-    # Perform real S3 upload and commit if Cloud handoff is enabled
+    # Đẩy lên S3 và commit nếu bật chế độ bàn giao lên Cloud
     if should_upload_s3 and s3_base_uri:
         manifest_data = upload_batch_to_s3(
             batch_dir=batch_dir,

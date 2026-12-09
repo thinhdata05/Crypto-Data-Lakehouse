@@ -1,11 +1,8 @@
 """
-Zero-JVM Pipeline Job: Raw Canonical Staging -> Bronze Iceberg Table (PyIceberg).
-Appends normalized multi-exchange records into lakehouse.bronze.crypto_bars
-using Partition-Aligned Half-Year Window Batching (`YYYY-H1`, `YYYY-H2`) across all symbols.
-This aligns writes 100% with `PARTITIONED BY (days(timestamp))`, producing exactly 1 coalesced
-Parquet file per UTC day (~2,055 files total instead of 84,149 small per-symbol files)
-while maintaining < 1.5 GB RAM and recording granular file-level SHA-256 lineage in
-`lakehouse.ops.ingestion_manifest` and job telemetry in `lakehouse.ops.pipeline_audit`.
+Pipeline Zero-JVM: Staging Canonical -> Bảng Bronze Iceberg (PyIceberg).
+Nạp bổ sung (append) dữ liệu đa sàn vào lakehouse.bronze.crypto_bars theo cửa sổ Quý
+(căn chỉnh theo phân vùng days(timestamp) để gom thành 1 file Parquet/ngày UTC, giữ RAM < 1.5 GB),
+đồng thời ghi nhận mã băm SHA-256 vào lakehouse.ops.ingestion_manifest và nhật ký vào lakehouse.ops.pipeline_audit.
 """
 
 from __future__ import annotations
@@ -90,9 +87,9 @@ def get_catalog():
 
 def extract_time_bucket(filename: str) -> str:
     """
-    Assigns a canonical staging file to a Quarter bucket ('YYYY-Q1' .. 'YYYY-Q4')
-    so all 68 symbols for the same UTC day are coalesced into a single daily Parquet file
-    while capping peak Arrow memory per commit.
+    Gán mỗi file staging vào một bucket theo Quý ('YYYY-Q1' .. 'YYYY-Q4')
+    để gom toàn bộ 68 symbol trong cùng một ngày UTC vào 1 file Parquet duy nhất
+    nhưng vẫn giới hạn mức RAM đỉnh cho mỗi lần commit.
     """
     m = MONTH_FILE_REGEX.search(filename)
     if m:
@@ -123,7 +120,7 @@ def main() -> None:
     if existing_hashes:
         print(f"Loaded {len(existing_hashes):,} existing file hashes from ops.ingestion_manifest.")
 
-    # Discover all matching parquet files across exchanges & symbols, grouped by Half-Year bucket
+    # Tìm toàn bộ file Parquet khớp điều kiện trên các sàn và symbol, gom theo bucket thời gian
     bucketed_files: dict[str, list[tuple[str, str, str]]] = defaultdict(list)
     exchange_dirs = [
         d for d in sorted(os.listdir(input_path))
@@ -235,7 +232,7 @@ def main() -> None:
         f"total Bronze records in {total_elapsed:.1f}s ({total_ingested / max(total_elapsed, 1):,.0f} rows/s)."
     )
 
-    # Record pipeline audit in ops.pipeline_audit
+    # Ghi nhận nhật ký chạy pipeline vào ops.pipeline_audit
     if total_ingested > 0:
         try:
             audit_table = catalog.load_table("ops.pipeline_audit")

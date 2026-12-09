@@ -1,11 +1,7 @@
 """
-Catalog Partition Spec Verification & Migration Runner.
-
-Enforces Lakehouse Invariant 01:
-- Partitioning MUST strictly be days(timestamp) (or days(trade_date) / days(created_at) / days(processed_at)).
-- NEVER partition by exchange or raw_symbol.
-- Automatically checks live Iceberg catalog tables, evolves obsolete partition specs,
-  and verifies conformity across Control Plane (`ops.*`) and Data Plane (`bronze.*`, `silver.*`, `gold.*`).
+Kiểm toán đặc tả phân vùng (Partition Spec) và nâng cấp tự động cho các bảng Iceberg.
+Đảm bảo tất cả bảng đều tuân thủ nguyên tắc phân vùng days(timestamp),
+không phân vùng theo exchange hoặc raw_symbol.
 """
 
 from __future__ import annotations
@@ -18,8 +14,7 @@ import sys
 from pyiceberg.catalog import load_catalog
 from pyiceberg.exceptions import NoSuchTableError
 
-
-# Core Local Lakehouse Tables (required on Local s3://lakehouse/):
+# Danh sách bảng Iceberg bắt buộc tại kho lưu trữ s3://lakehouse/
 REQUIRED_LOCAL_TABLES = {
     "ops.ingestion_manifest": {
         "allowed_specs": [["processed_at_day"]],
@@ -43,6 +38,7 @@ TABLE_PARTITION_INVARIANTS = dict(REQUIRED_LOCAL_TABLES)
 
 
 def get_catalog():
+    # Khởi tạo kết nối PyIceberg Catalog
     rest_uri = os.getenv("ICEBERG_REST_URI", "http://rest:8181")
     s3_endpoint = os.getenv("MINIO_ENDPOINT", "http://minio:9000")
     s3_access_key = os.getenv("AWS_ACCESS_KEY_ID", "admin")
@@ -61,13 +57,14 @@ def get_catalog():
 
 
 def verify_and_migrate(auto_evolve: bool = True) -> bool:
+    """Kiểm tra và tự động loại bỏ các trường phân vùng bị cấm."""
     catalog = get_catalog()
     all_passed = True
     results = []
 
-    print("=" * 90)
-    print(f"[{datetime.now(timezone.utc).isoformat()}] ICEBERG CATALOG PARTITION SPEC VERIFICATION")
-    print("=" * 90)
+    print("=" * 80)
+    print(f"[{datetime.now(timezone.utc).isoformat()}] KIỂM ĐỊNH PHÂN VÙNG ICEBERG CATALOG")
+    print("=" * 80)
 
     for table_name, rules in TABLE_PARTITION_INVARIANTS.items():
         is_required = table_name in REQUIRED_LOCAL_TABLES
@@ -82,7 +79,7 @@ def verify_and_migrate(auto_evolve: bool = True) -> bool:
 
             if forbidden_present:
                 if auto_evolve:
-                    print(f"[EVOLVE] Table {table_name} contains forbidden partition fields: {forbidden_present}. Evolving...")
+                    print(f"[NÂNG CẤP] Bảng {table_name} chứa trường phân vùng bị cấm: {forbidden_present}. Đang loại bỏ...")
                     try:
                         update = tbl.update_spec()
                         for f in forbidden_present:
@@ -91,50 +88,54 @@ def verify_and_migrate(auto_evolve: bool = True) -> bool:
                         tbl = catalog.load_table(table_name)
                         spec_fields = [f.name for f in tbl.spec().fields]
                         status = "EVOLVED"
-                        note = f"Removed {forbidden_present} -> now {spec_fields}"
+                        note = f"Đã loại bỏ {forbidden_present} -> hiện tại: {spec_fields}"
                     except Exception as ev_err:
                         status = "FAIL"
-                        note = f"Failed to evolve: {ev_err}"
+                        note = f"Lỗi nâng cấp spec: {ev_err}"
                         all_passed = False
                 else:
                     status = "FAIL"
-                    note = f"Contains forbidden fields {forbidden_present}"
+                    note = f"Chứa trường bị cấm {forbidden_present}"
                     all_passed = False
             elif spec_fields not in rules["allowed_specs"]:
                 status = "WARN"
-                note = f"Spec fields {spec_fields} not in standard {rules['allowed_specs']}"
+                note = f"Các trường {spec_fields} không trùng danh mục chuẩn {rules['allowed_specs']}"
 
             results.append((table_name, status, note))
 
         except NoSuchTableError:
             if is_required:
-                results.append((table_name, "MISSING", "Required table does not exist in catalog"))
+                results.append((table_name, "MISSING", "Bảng bắt buộc chưa tồn tại"))
                 all_passed = False
             else:
-                results.append((table_name, "SKIP", "Cloud-only table (not initialized on Local Producer)"))
+                results.append((table_name, "SKIP", "Bảng không bắt buộc trên Local"))
         except Exception as e:
             results.append((table_name, "ERROR", str(e)))
             all_passed = False
 
-    print(f"{'Table Name':<38} | {'Status':<8} | {'Details'}")
-    print("-" * 90)
+    print(f"{'Tên Bảng':<30} | {'Trạng Thái':<10} | {'Chi Tiết'}")
+    print("-" * 80)
     for tname, status, note in results:
         indicator = "✅" if status in ("PASS", "EVOLVED", "SKIP") else ("⚠️" if status == "WARN" else "❌")
-        print(f"{tname:<38} | {indicator} {status:<6} | {note}")
-    print("-" * 90)
+        print(f"{tname:<30} | {indicator} {status:<8} | {note}")
+    print("-" * 80)
 
     if all_passed:
-        print("[SUCCESS] All Iceberg catalog tables strictly satisfy Lakehouse Invariant 01!")
+        print("[THÀNH CÔNG] Toàn bộ các bảng Iceberg đều thỏa mãn tiêu chuẩn phân vùng!")
     else:
-        print("[FAILURE] One or more required tables violate partition invariants or are missing.")
+        print("[THẤT BẠI] Một hoặc nhiều bảng vi phạm quy tắc phân vùng hoặc bị thiếu.")
 
     return all_passed
 
 
-if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Verify and evolve Iceberg table partition specs")
-    parser.add_argument("--no-evolve", action="store_true", help="Do not auto-evolve violating partition specs")
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Kiểm tra và nâng cấp đặc tả phân vùng Iceberg")
+    parser.add_argument("--no-evolve", action="store_true", help="Không tự động sửa các bảng vi phạm")
     args = parser.parse_args()
 
     success = verify_and_migrate(auto_evolve=not args.no_evolve)
     sys.exit(0 if success else 1)
+
+
+if __name__ == "__main__":
+    main()

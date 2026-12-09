@@ -9,6 +9,7 @@ Tài liệu này định nghĩa kiến trúc lưu trữ chuẩn của dự án *
 Trong cấu hình của Apache Iceberg và Spark (`spark.sql.catalog.lakehouse.warehouse`), từ khóa `warehouse` chỉ là **tên tham số cấu hình (config key)** chỉ định đường dẫn gốc của Catalog, hoàn toàn không bắt buộc tên bucket vật lý phải là `warehouse`.
 
 Dự án đặt tên bucket vật lý trên MinIO S3 là **`s3://lakehouse/`** (với DNS alias `lakehouse.minio` trên mạng `lakehouse-net`) vì 3 lý do cốt lõi:
+
 1. **Đúng bản chất kiến trúc**: Hệ thống lưu trữ dữ liệu mở (Open Table Format Apache Iceberg trên Parquet) kết hợp khả năng ACID của Data Warehouse và tính linh hoạt của Data Lake.
 2. **Tách biệt rõ khỏi thư mục local**: Ngăn chặn mọi nhầm lẫn giữa thư mục đệm trên ổ cứng máy chủ (`./staging`) và kho lưu trữ đối tượng thực sự trên MinIO (`s3://lakehouse/`).
 3. **Đồng bộ tên Catalog và Bucket**: Tên Catalog (`lakehouse`) trùng khớp trực tiếp với URI lưu trữ (`s3://lakehouse/`).
@@ -40,6 +41,7 @@ s3://lakehouse/
 ```
 
 ### Vì Sao Chỉ Duy Trì Một Bảng `silver.bars` Duy Nhất (Bỏ Thiết Kế Tách Đôi Silver)?
+
 - Ở thiết kế sơ khai, tầng Silver bị tách thành 2 bảng vật lý (`silver.crypto_bars` và `silver.curated_crypto_bars`), dẫn đến việc phải ghi và lưu trữ trùng lặp 104.7 triệu dòng hai lần trên đĩa mà không mang lại giá trị nghiệp vụ mới.
 - Trong kiến trúc chuẩn hiện tại, cả Local và Cloud đều thống nhất một bảng **`lakehouse.silver.bars`** duy nhất:
   - Thực hiện trọn vẹn trong **1 bước вектор hóa (Single-Pass DuckDB Vectorization)**:
@@ -51,18 +53,19 @@ s3://lakehouse/
 
 ## 3. Phân Định Rõ Vai Trò Giữa `./raw`, `./staging` Và `s3://lakehouse/`
 
-| Thành Phần | Vị Trí Vật Lý | Bản Chất & Nhiệm Vụ | Lưu Trữ Lâu Dài? |
-| :--- | :--- | :--- | :---: |
-| **`./raw/`** | Ổ cứng Host (`E:\...\raw\`) | Nguồn dữ liệu thô ban đầu: **87,693 file Parquet nhỏ lẻ theo ngày** (`38,677` file Alpaca + `49,016` file Binance). | Có (Read-Only Backup) |
+| Thành Phần                       | Vị Trí Vật Lý                             | Bản Chất & Nhiệm Vụ                                                                                                                                                                                                                          |            Lưu Trữ Lâu Dài?            |
+| :--------------------------------- | :-------------------------------------------- | :----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | :----------------------------------------: |
+| **`./raw/`**               | Ổ cứng Host (`E:\...\raw\`)               | Nguồn dữ liệu thô ban đầu: **87,693 file Parquet nhỏ lẻ theo ngày** (`38,677` file Alpaca + `49,016` file Binance).                                                                                                           |           Có (Read-Only Backup)           |
 | **`./staging/canonical/`** | Ổ cứng Host (`E:\...\staging\canonical\`) | **Tầng đệm Pre-Bronze (Coalescing Buffer)**: Gom 87,693 file ngày thành **2,939 file tháng**, đồng nhất kiểu dữ liệu `int64`/`double` (`promote_options="permissive"`), và lọc giữ 68 cặp thanh khoản chính. | Không (Có thể xóa sau khi nạp Bronze) |
-| **`./staging/confirmed/`** | Ổ cứng Host (`E:\...\staging\confirmed\`) | **Tầng đệm Outbox cho Cloud**: Chứa các lát cắt Parquet hàng giờ (`alpaca_bars.parquet`, `binance_bars.parquet`) + `_manifest.json` để đẩy lên Cloud S3 `confirmed/`. | Không (TTL 7 ngày) |
-| **`s3://lakehouse/`** | MinIO Volume (`docker_data.vhdx`) | **Kho Data Lakehouse chính thức**: Chứa toàn bộ bảng Iceberg (`ops.*`, `bronze.crypto_bars`, `silver.bars`) kèm metadata, snapshots và manifest lists. | **CÓ (Authoritative Storage)** |
+| **`./staging/confirmed/`** | Ổ cứng Host (`E:\...\staging\confirmed\`) | **Tầng đệm Outbox cho Cloud**: Chứa các lát cắt Parquet hàng giờ (`alpaca_bars.parquet`, `binance_bars.parquet`) + `_manifest.json` để đẩy lên Cloud S3 `confirmed/`.                                                |            Không (TTL 7 ngày)            |
+| **`s3://lakehouse/`**      | MinIO Volume (`docker_data.vhdx`)           | **Kho Data Lakehouse chính thức**: Chứa toàn bộ bảng Iceberg (`ops.*`, `bronze.crypto_bars`, `silver.bars`) kèm metadata, snapshots và manifest lists.                                                                       |   **CÓ (Authoritative Storage)**   |
 
 ---
 
 ## 4. Giải Thích Chi Tiết Luồng Nạp Dữ Liệu Hiện Tại (Data Ingestion Flow)
 
 ### A. Câu Hỏi Cốt Lõi: Tại Sao Không Đẩy Thẳng 87,693 File `./raw` Vào `bronze.crypto_bars` Mà Đi Qua `./staging/canonical`?
+
 1. **Vấn đề kỹ thuật của `./raw`**:
    - Thư mục `./raw` chứa **87,693 file Parquet rời rạc theo từng ngày** (mỗi file chỉ vài KB đến vài chục KB). Nếu mở giao dịch Iceberg append trực tiếp 87,693 lần hoặc đọc từng file qua S3 API, hệ thống sẽ bị nghẽn I/O nghiêm trọng.
    - Ngoài ra, dữ liệu thô của Alpaca có hiện tượng **trôi kiểu dữ liệu (Schema Drift)**: những ngày không có giao dịch thì cột `volume` có kiểu `int64` (`0`), còn những ngày có giao dịch lại mang kiểu `double`, gây lỗi `ArrowInvalid: Unable to merge: Field volume has incompatible types: double vs int64` trên 123 tháng dữ liệu.
@@ -71,6 +74,7 @@ s3://lakehouse/
    - **Lưu ý trung thực về mặt lý thuyết Medallion**: Hiện tại trong `alpaca.py` và `binance.py` có thực hiện lọc sơ bộ `timestamp >= 2021-01-01` và `open > 0 & high >= low & volume >= 0` ngay khi tạo file canonical. Do đó, dữ liệu khi vào `bronze.crypto_bars` (`104,706,818` dòng) là **Canonical Raw Bars** (đã chuẩn hóa cấu trúc cột và lọc sơ bộ nến rác âm/trước 2021), chứ chưa phải là bản dump thô nguyên xi 100% của các cặp tiền phụ.
 
 ### B. Luồng Nạp Từ `./staging/canonical` Vào `lakehouse.bronze.crypto_bars` (`raw_to_bronze.py`)
+
 1. **Kiểm tra lũy kế cấp độ file (Per-File SHA-256 Gate)**:
    - Tải danh sách mã băm SHA-256 từ `lakehouse.ops.ingestion_manifest`. Mọi file `.parquet` đã từng nạp sẽ được bỏ qua tức thì (`SKIP`).
 2. **Gom nhóm theo Quý căn chỉnh phân vùng (Partition-Aligned Quarter Batching `YYYY-Q1..Q4`)**:
@@ -79,12 +83,15 @@ s3://lakehouse/
    - **Kết quả**: Nạp **104,706,818 dòng** vào `bronze.crypto_bars` chỉ sinh ra đúng **2,071 file Parquet** (giảm **41 lần** số file!).
 
 ### C. Luồng Biến Đổi Từ `bronze.crypto_bars` Sang `lakehouse.silver.bars` (`bronze_to_silver.py`)
+
 1. **Streaming theo từng Tháng lịch (`YYYY-MM`)**:
    - Đọc dữ liệu từ `bronze.crypto_bars` theo từng cửa sổ 1 tháng (`[YYYY-MM-01T00:00:00+00:00, next_month)`), mỗi tháng khoảng `1.0M – 2.4M` dòng trên toàn bộ 68 symbols (`Peak RAM < 800 MB`).
    - Hỗ trợ **Monthly Checkpoint Resume**: Tự động kiểm tra xem tháng `YYYY-MM` đã có trong `silver.bars` chưa; nếu có rồi thì `SKIP` ngay lập tức (trừ khi truyền cờ `--force-replay`).
 2. **Xử lý Vector hóa trong DuckDB In-Process**:
    - **Lọc đủ các điều kiện toán học OHLCV và tính toàn vẹn giao dịch**:
-     $$\text{open, high, low, close} > 0 \;\land\; \text{high} \ge \text{low} \;\land\; \text{high} \ge \text{open} \;\land\; \text{high} \ge \text{close} \;\land\; \text{low} \le \text{open} \;\land\; \text{low} \le \text{close} \;\land\; \text{volume} \ge 0 \;\land\; (\text{trade\_count IS NULL} \lor \text{trade\_count} \ge 0)$$
+     $$
+     \text{open, high, low, close} > 0 \;\land\; \text{high} \ge \text{low} \;\land\; \text{high} \ge \text{open} \;\land\; \text{high} \ge \text{close} \;\land\; \text{low} \le \text{open} \;\land\; \text{low} \le \text{close} \;\land\; \text{volume} \ge 0 \;\land\; (\text{trade\_count IS NULL} \lor \text{trade\_count} \ge 0)
+     $$
    - **Gán trọng số ưu tiên động (`priority`)**:
      - `source = 'correction'` $\to$ `priority = 3`
      - `source = 'historical'` $\to$ `priority = 2`

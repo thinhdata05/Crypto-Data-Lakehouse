@@ -1,14 +1,7 @@
 """
-Binance Source Preprocessor.
-Processes raw Binance klines, extracts trailing quote currency, derives base/quote,
-normalizes timestamps to UTC, enforces baseline cutoff (>= 2021-01-01), applies OHLCV sanity checks,
-and writes canonical staging Parquet.
-
-According to PROJECT_LAKEHOUSE_MIGRATION_SPEC_FINAL.md Section 9:
-- Dedicated module for Binance.
-- Preprocessing does NOT assign priority (handled in Spark).
-- Exchange is 'binance', source is 'historical'.
-- Business key: (exchange, raw_symbol, timestamp).
+Tiền xử lý dữ liệu nguồn Binance:
+Đọc dữ liệu nến klines thô từ Binance, tách base/quote currency, chuẩn hóa timestamp sang UTC,
+áp dụng mốc thời gian (>= 2021-01-01) và ghi file Parquet tháng vào staging canonical.
 """
 
 from __future__ import annotations
@@ -16,20 +9,17 @@ from __future__ import annotations
 import argparse
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from datetime import datetime, timezone
-import glob
 import os
 import sys
 import time
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Optional, Tuple
 import uuid
 
 import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-# Add project root
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "../..")))
-
 from src.preprocessing.normalizer import (
     CANONICAL_PREPROCESSED_ARROW_SCHEMA,
     CANONICAL_PREPROCESSED_COLUMNS,
@@ -45,12 +35,8 @@ def get_default_paths() -> tuple[str, str]:
         raw_root = "/home/iceberg/raw/binance/kline"
         staging_root = "/home/iceberg/staging_local/canonical"
     else:
-        raw_root = os.path.abspath(
-            os.path.join(os.path.dirname(__file__), "../../raw/binance/kline")
-        )
-        staging_root = os.path.abspath(
-            os.path.join(os.path.dirname(__file__), "../../staging/canonical")
-        )
+        raw_root = os.path.abspath(os.path.join(os.path.dirname(__file__), "../../raw/binance/kline"))
+        staging_root = os.path.abspath(os.path.join(os.path.dirname(__file__), "../../staging/canonical"))
     return raw_root, staging_root
 
 
@@ -70,12 +56,7 @@ def process_binance_month(
     output_dir: str,
     batch_id: str,
 ) -> Tuple[int, int, Optional[str]]:
-    """
-    Processes all daily files in a single month directory for Binance.
-    Reads day files in batch, concatenates into a single Table, normalizes,
-    and writes 1 consolidated monthly Parquet file.
-    Returns (num_files_processed, num_rows_written, error_message).
-    """
+    """Xử lý toàn bộ các file ngày trong 1 tháng của Binance thành 1 file Parquet duy nhất."""
     try:
         if not os.path.exists(month_dir):
             return 0, 0, None
@@ -89,7 +70,6 @@ def process_binance_month(
         for fp in file_paths:
             try:
                 pf = pq.ParquetFile(fp)
-                # Omit 'symbol' from columns to prevent Arrow schema type incompatibility between files
                 cols = [
                     c
                     for c in ["timestamp", "open", "high", "low", "close", "volume", "trade_count"]
@@ -97,7 +77,7 @@ def process_binance_month(
                 ]
                 tables.append(pf.read(columns=cols))
             except Exception as fe:
-                print(f"Warning: skipping corrupt file {fp}: {fe}", file=sys.stderr)
+                print(f"Cảnh báo: Bỏ qua file lỗi {fp}: {fe}", file=sys.stderr)
 
         if not tables:
             return len(file_paths), 0, None
@@ -107,15 +87,15 @@ def process_binance_month(
         if df.empty:
             return len(file_paths), 0, None
 
-        # Standardize timestamp to UTC and microsecond precision
+        # Chuẩn hóa timestamp sang UTC
         df["timestamp"] = pd.to_datetime(df["timestamp"], utc=True).dt.floor("us")
 
-        # Baseline cutoff >= 2021-01-01 (SPEC Section 8)
+        # Giữ lại các bản ghi từ 2021-01-01 trở đi
         df = df[df["timestamp"] >= HISTORICAL_CUTOFF_UTC]
         if df.empty:
             return len(file_paths), 0, None
 
-        # Market sanity checks
+        # Kiểm tra tính hợp lệ cơ bản của dữ liệu nến
         valid_mask = (
             (df["open"] > 0)
             & (df["high"] > 0)
@@ -129,7 +109,6 @@ def process_binance_month(
         if df.empty:
             return len(file_paths), 0, None
 
-        # Derive metadata
         clean_sym = clean_raw_symbol(raw_sym)
         base_curr, quote_curr, canonical_sym = split_binance_symbol(clean_sym)
 
@@ -146,7 +125,7 @@ def process_binance_month(
         )
         df["batch_id"] = batch_id
 
-        # Write consolidated monthly Parquet
+        # Ghi file Parquet tháng hợp nhất
         target_folder = os.path.join(output_dir, "binance", canonical_sym)
         os.makedirs(target_folder, exist_ok=True)
         out_filename = f"{canonical_sym}_{year_str}_{month_str}_{batch_id[:8]}.parquet"
@@ -161,7 +140,7 @@ def process_binance_month(
 
         return len(file_paths), len(df), None
     except Exception as e:
-        return 0, 0, f"Error processing {raw_sym} {year_str}-{month_str}: {e}"
+        return 0, 0, f"Lỗi xử lý {raw_sym} {year_str}-{month_str}: {e}"
 
 
 def run_binance_preprocessor(
@@ -179,16 +158,14 @@ def run_binance_preprocessor(
     workers = max_workers or min(os.cpu_count() or 4, 8)
 
     t_start = time.time()
-    print(f"[{datetime.now(timezone.utc).isoformat()}] Binance Preprocessing starting (Workers: {workers})...")
-    print(f"Source Raw Directory: {raw_dir}")
-    print(f"Target Staging Directory: {output_dir}")
+    print(f"[{datetime.now(timezone.utc).isoformat()}] Bắt đầu tiền xử lý Binance (Luồng: {workers})...")
+    print(f"Thư mục nguồn thô: {raw_dir}")
+    print(f"Thư mục đích: {output_dir}")
 
     os.makedirs(output_dir, exist_ok=True)
-
     if not os.path.exists(raw_dir):
-        raise FileNotFoundError(f"Binance raw directory not found: {raw_dir}")
+        raise FileNotFoundError(f"Không tìm thấy thư mục thô Binance: {raw_dir}")
 
-    # Discover symbol directories directly
     raw_symbols = [
         d.replace("symbol=", "")
         for d in os.listdir(raw_dir)
@@ -198,12 +175,11 @@ def run_binance_preprocessor(
     if symbol_filter:
         raw_symbols = [s for s in raw_symbols if symbol_filter.upper() in s.upper()]
     else:
-        # Scope Decision (SPEC_FINAL Section 4): Only 1 quote currency per symbol is retained (prefer USDT > USDC > USD > BTC)
+        # Lọc cặp báo giá ưu tiên (Binance ưu tiên USDT > USDC > USD > BTC)
         preferred = resolve_preferred_quote_symbols(raw_symbols, exchange="binance")
         raw_symbols = [s for s in raw_symbols if s in preferred]
-        print(f"Retained {len(raw_symbols)} preferred quote symbols for Binance.")
+        print(f"Đã giữ lại {len(raw_symbols)} cặp mã ưu tiên cho Binance.")
 
-    # Build list of month processing jobs
     jobs = []
     for s in sorted(raw_symbols):
         sym_dir = os.path.join(raw_dir, f"symbol={s}")
@@ -218,10 +194,8 @@ def run_binance_preprocessor(
                 continue
 
             year_val = y_name.replace("year=", "")
-            if not year_val.isdigit():
+            if not year_val.isdigit() or int(year_val) < 2021:
                 continue
-            if int(year_val) < 2021:
-                continue  # Skip pre-2021 immediately at directory level
             if year_filter and str(year_filter) != str(year_val):
                 continue
 
@@ -232,7 +206,7 @@ def run_binance_preprocessor(
                 month_val = m_name.replace("month=", "")
                 jobs.append((m_path, s, year_val, month_val, output_dir, batch_id))
 
-    print(f"Found {len(jobs)} monthly batches to process across {len(raw_symbols)} symbols (cutoff >= 2021).")
+    print(f"Tìm thấy {len(jobs)} tháng cần xử lý trên {len(raw_symbols)} mã.")
 
     total_files = 0
     total_canonical_rows = 0
@@ -256,8 +230,8 @@ def run_binance_preprocessor(
                     pct = (completed_months / len(jobs)) * 100
                     elapsed = time.time() - t_start
                     print(
-                        f"[{datetime.now(timezone.utc).isoformat()}] Progress: {completed_months}/{len(jobs)} months ({pct:.1f}%) | "
-                        f"Files: {total_files} | Canonical rows: {total_canonical_rows} | Elapsed: {elapsed:.1f}s"
+                        f"Tiến độ: {completed_months}/{len(jobs)} tháng ({pct:.1f}%) | "
+                        f"Files: {total_files} | Dòng: {total_canonical_rows:,} | Thời gian: {elapsed:.1f}s"
                     )
 
     elapsed_total = time.time() - t_start
@@ -273,24 +247,22 @@ def run_binance_preprocessor(
         "errors_count": len(errors),
     }
 
-    print("=" * 80)
-    print("BINANCE PREPROCESSING COMPLETED")
+    print("=" * 60)
+    print("HOÀN TẤT TIỀN XỬ LÝ BINANCE")
     for k, v in summary.items():
-        print(f"{k}: {v}")
-    if errors:
-        print(f"First 5 errors: {errors[:5]}")
-    print("=" * 80)
+        print(f"  {k}: {v}")
+    print("=" * 60)
     return summary
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Binance Preprocessor")
-    parser.add_argument("--raw-dir", default=None, help="Root directory for Binance raw files")
-    parser.add_argument("--output-dir", default=None, help="Staging output directory")
-    parser.add_argument("--symbol", default=None, help="Filter by symbol")
-    parser.add_argument("--year", default=None, help="Filter by year")
-    parser.add_argument("--batch-id", default=None, help="Batch UUID")
-    parser.add_argument("--workers", type=int, default=None, help="Parallel worker count")
+    parser = argparse.ArgumentParser(description="Tiền xử lý dữ liệu Binance")
+    parser.add_argument("--raw-dir", default=None, help="Thư mục file thô Binance")
+    parser.add_argument("--output-dir", default=None, help="Thư mục staging đích")
+    parser.add_argument("--symbol", default=None, help="Bộ lọc symbol")
+    parser.add_argument("--year", default=None, help="Bộ lọc năm")
+    parser.add_argument("--batch-id", default=None, help="Mã định danh batch")
+    parser.add_argument("--workers", type=int, default=None, help="Số tiến trình song song")
 
     args = parser.parse_args()
     run_binance_preprocessor(

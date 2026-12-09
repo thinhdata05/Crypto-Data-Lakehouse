@@ -1,15 +1,14 @@
 """
-Airflow DAG: Lakehouse Historical Backfill (Multi-Exchange — Option 1 Local Producer).
-Pipeline Flow:
-1. Alpaca Source Preprocessing (src/preprocessing/alpaca.py)
-2. Binance Source Preprocessing (src/preprocessing/binance.py)
-3. Iceberg Local Tables DDL Creation (sql/ddl/01_create_iceberg_tables.sql)
-4. Raw Staging -> Iceberg Bronze (src/pipeline/bronze/raw_to_bronze.py)
+Airflow DAG: Nạp dữ liệu lịch sử Lakehouse (Đa sàn — Local Producer Option 1).
+Luồng xử lý:
+1. Tiền xử lý nguồn Alpaca (src/preprocessing/alpaca.py)
+2. Tiền xử lý nguồn Binance (src/preprocessing/binance.py)
+3. Khởi tạo DDL bảng Iceberg Local (sql/ddl/01_create_iceberg_tables.sql)
+4. Staging -> Bronze Iceberg (src/pipeline/bronze/raw_to_bronze.py)
 5. Bronze -> Silver (src/pipeline/silver/bronze_to_silver.py -> lakehouse.silver.bars)
-6. Multi-Exchange Data Quality Validation on Silver (src/pipeline/quality/data_validation.py)
+6. Kiểm định chất lượng dữ liệu Silver (src/pipeline/quality/data_validation.py)
 
-Note (Option 1): Local stops at authoritative Silver (`lakehouse.silver.bars`).
-Gold tables and views are materialized exclusively on Cloud after convergence.
+Lưu ý: Local dừng tại tầng Silver (lakehouse.silver.bars); tầng Gold được xử lý trên Cloud.
 """
 
 from datetime import datetime, timedelta
@@ -40,7 +39,7 @@ def generate_batch_id(**context) -> str:
 with DAG(
     dag_id="lakehouse_historical_backfill",
     default_args=default_args,
-    schedule=None,  # Triggered manually or via API
+    schedule=None,  # Chạy thủ công hoặc kích hoạt qua API
     catchup=False,
     max_active_runs=1,
     tags=["lakehouse", "iceberg", "historical", "backfill", "alpaca", "binance"],
@@ -54,7 +53,7 @@ with DAG(
         python_callable=generate_batch_id,
     )
 
-    # 1. Alpaca Source Preprocessing (Python boundary)
+    # 1. Tiền xử lý dữ liệu thô Alpaca
     alpaca_preprocessing = BashOperator(
         task_id="alpaca_source_preprocessing",
         bash_command="""
@@ -67,7 +66,7 @@ with DAG(
         """,
     )
 
-    # 2. Binance Source Preprocessing (Python boundary)
+    # 2. Tiền xử lý dữ liệu thô Binance
     binance_preprocessing = BashOperator(
         task_id="binance_source_preprocessing",
         bash_command="""
@@ -80,7 +79,7 @@ with DAG(
         """,
     )
 
-    # 3. Ensure Iceberg Tables exist and strictly conform to partition invariants
+    # 3. Khởi tạo bảng Iceberg và kiểm tra quy tắc phân vùng
     init_iceberg_tables = BashOperator(
         task_id="init_iceberg_tables",
         bash_command="""
@@ -91,7 +90,7 @@ with DAG(
         """,
     )
 
-    # 4. Raw Staging -> Iceberg Bronze
+    # 4. Nạp Staging -> Bronze Iceberg
     raw_to_bronze = BashOperator(
         task_id="raw_to_bronze",
         bash_command="""
@@ -104,7 +103,7 @@ with DAG(
         """,
     )
 
-    # 5. Iceberg Bronze -> Silver (lakehouse.silver.bars)
+    # 5. Làm sạch & khử trùng lặp Bronze -> Silver (lakehouse.silver.bars)
     bronze_to_silver = BashOperator(
         task_id="bronze_to_silver",
         bash_command="""
@@ -118,7 +117,7 @@ with DAG(
         """,
     )
 
-    # 6. Multi-Exchange Data Quality Validation on Silver (Option 1: Local stops here)
+    # 6. Kiểm định chất lượng dữ liệu trên Silver (Local dừng tại đây)
     run_data_validation = BashOperator(
         task_id="run_data_validation",
         bash_command="""

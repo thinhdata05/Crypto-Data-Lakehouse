@@ -1,11 +1,8 @@
 """
-Incremental Sync Job: Hourly window sync and intra-exchange priority reconciliation.
-Reads incremental changes from Bronze/Silver within the specified time window,
-applies intra-exchange priority resolution (3 > 2 > 1, including late updates T='u' with priority=3),
-and merges into `lakehouse.silver.bars` on (exchange, raw_symbol, timestamp)
-with strict partition-pruning date bounds.
-Preserves multi-exchange independence (Alpaca and Binance records are never merged together).
-Supports both Zero-JVM-OOM PyIceberg + DuckDB engine (default) and PySpark MERGE INTO.
+Luồng đồng bộ gia tăng hàng giờ: Đối soát dữ liệu và áp dụng ưu tiên nội bộ sàn (3 > 2 > 1).
+Đọc thay đổi từ Bronze/Silver trong khung giờ chỉ định, xử lý ưu tiên (kể cả T='u' với priority=3),
+hợp nhất vào lakehouse.silver.bars theo khóa (exchange, raw_symbol, timestamp) với lọc phân vùng ngày UTC.
+Đảm bảo độc lập đa sàn (không gộp Alpaca và Binance); hỗ trợ PyIceberg + DuckDB (mặc định) và Spark.
 """
 
 from __future__ import annotations
@@ -21,7 +18,7 @@ import pyarrow as pa
 try:
     from pyiceberg.catalog import load_catalog
     from pyiceberg.expressions import And, EqualTo, GreaterThanOrEqual, LessThan, Or
-except ImportError:  # pragma: no cover - optional on host without pyiceberg
+except ImportError:  # Tùy chọn trên máy host chưa cài pyiceberg
     load_catalog = None
     And = EqualTo = GreaterThanOrEqual = LessThan = Or = None
 
@@ -89,8 +86,8 @@ def compute_partition_day_bounds(
     include_tz: bool = False,
 ) -> tuple[str, str]:
     """
-    Expands [min_ts, max_ts] to UTC day boundaries [00:00:00Z of min_day, 00:00:00Z of max_day + 1 day]
-    so Iceberg partition filters align strictly with PARTITIONED BY (days(timestamp)).
+    Mở rộng [min_ts, max_ts] ra ranh giới ngày UTC [00:00:00Z của min_day, 00:00:00Z của max_day + 1 ngày]
+    để bộ lọc phân vùng Iceberg khớp chính xác với PARTITIONED BY (days(timestamp)).
     """
     if min_ts.tzinfo is None:
         min_ts = min_ts.replace(tzinfo=timezone.utc)
@@ -115,9 +112,9 @@ def reconcile_window_tables_in_duckdb(
     target_time_col: str = "ingested_at",
 ) -> pa.Table:
     """
-    Reconciles incoming Silver rows against existing target partition rows in-memory using DuckDB.
-    Applies intra-exchange priority rule (3 > 2 > 1) and tie-breaks by timestamp column DESC,
-    with incoming updates winning ties (updates.ingested_at >= target.<target_time_col>).
+    Đối soát các dòng Silver mới với dữ liệu phân vùng hiện có trong DuckDB.
+    Áp dụng thứ tự ưu tiên nội bộ sàn (3 > 2 > 1) và phân xử hòa theo mốc thời gian DESC
+    (dữ liệu mới thắng nếu ingested_at >= target.<target_time_col>).
     """
     duck_con.register("existing_target", existing_arr)
     duck_con.register("incoming_source", incoming_arr)
@@ -234,7 +231,7 @@ def run_duckdb_incremental_sync(
         )
         print(f"Bounded partition window for reconciliation: [{day_start_iso}, {day_end_iso})")
 
-        # Reconcile into Silver (lakehouse.silver.bars)
+        # Đối soát vào Silver (lakehouse.silver.bars)
         existing_silver_arr = silver_tbl.scan(row_filter=partition_window_filter).to_arrow()
         reconciled_silver_arr = reconcile_window_tables_in_duckdb(
             duck_con,
@@ -252,7 +249,7 @@ def run_duckdb_incremental_sync(
         if not sync_gold:
             print("[OPTION 1 PRODUCER MODE] Skipped Local Gold sync (Gold is materialized exclusively on Cloud).")
 
-    # Log audit entry in ops.pipeline_audit
+    # Ghi nhật ký chạy pipeline vào ops.pipeline_audit
     try:
         audit_tbl = catalog.load_table("ops.pipeline_audit")
         now_utc = datetime.now(timezone.utc)
