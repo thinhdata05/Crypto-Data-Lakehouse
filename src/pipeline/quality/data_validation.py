@@ -115,6 +115,7 @@ def run_validation(
             "low",
             "close",
             "volume",
+            "trade_count",
             "quote_currency",
         )
 

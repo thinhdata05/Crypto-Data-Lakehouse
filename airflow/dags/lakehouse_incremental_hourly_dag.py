@@ -65,6 +65,8 @@ with DAG(
         echo "TASK: Fetching REST API Bars (Batch: $BATCH_ID)..."
         docker exec lakehouse-spark-iceberg python3 \
             /home/iceberg/src/pipeline/incremental/rest_fetcher.py \
+            --binance-symbols "BTCUSDT,ETHUSDT,SOLUSDT" \
+            --alpaca-symbols "BTC_USD,ETH_USD,SOL_USD,USDT_USD,USDC_USD" \
             --batch-id "$BATCH_ID" \
             --limit 60
         """,

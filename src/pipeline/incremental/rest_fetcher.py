@@ -326,15 +326,34 @@ def run_incremental_fetch(
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Incremental REST API Fetcher")
-    parser.add_argument("--binance-symbols", default="BTCUSDT,ETHUSDT", help="Comma separated Binance symbols")
-    parser.add_argument("--alpaca-symbols", default="BTC_USD,ETH_USD", help="Comma separated Alpaca symbols")
+    parser.add_argument(
+        "--binance-symbols",
+        default="BTCUSDT,ETHUSDT,SOLUSDT",
+        help="Comma separated Binance symbols",
+    )
+    parser.add_argument(
+        "--alpaca-symbols",
+        default="BTC_USD,ETH_USD,SOL_USD,USDT_USD,USDC_USD",
+        help="Comma separated Alpaca symbols",
+    )
+    parser.add_argument(
+        "--all-universe",
+        action="store_true",
+        default=False,
+        help="Fetch all 68 approved symbols (34 Binance + 34 Alpaca) from ops.ingestion_manifest",
+    )
     parser.add_argument("--limit", type=int, default=10, help="Number of bars to fetch")
     parser.add_argument("--output-dir", default=None, help="Output staging directory")
     parser.add_argument("--batch-id", default=None, help="Batch UUID")
     args = parser.parse_args()
 
-    binance_syms = [s.strip() for s in args.binance_symbols.split(",") if s.strip()]
-    alpaca_syms = [s.strip() for s in args.alpaca_symbols.split(",") if s.strip()]
+    if args.all_universe:
+        universe = get_approved_universe()
+        binance_syms = sorted(universe.get("binance", []))
+        alpaca_syms = sorted(universe.get("alpaca", []))
+    else:
+        binance_syms = [s.strip() for s in args.binance_symbols.split(",") if s.strip()]
+        alpaca_syms = [s.strip() for s in args.alpaca_symbols.split(",") if s.strip()]
 
     result = run_incremental_fetch(
         binance_symbols=binance_syms,
