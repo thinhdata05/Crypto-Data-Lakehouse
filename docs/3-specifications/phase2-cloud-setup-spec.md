@@ -235,12 +235,14 @@ Hệ thống phân tách nghiêm ngặt giữa quyền ghi vùng đệm của Lo
   1. Đọc `_manifest.json`, xác thực mã băm **SHA-256** từng file `.parquet` trong `confirmed/` trước khi nạp.
   2. Hút các file landing trong `bronze/rt_bars_landing/`, append bất biến vào `crypto_bronze.rt_bars`, sau đó xóa object landing đã xử lý.
   3. Lọc 7 quy tắc OHLCV, tính biên ngày UTC `[day_start, day_end)`, đọc `crypto_silver.bars` đúng trong các phân vùng ngày đó và khử trùng lặp in-memory bằng DuckDB (`PARTITION BY exchange, raw_symbol, timestamp ORDER BY priority DESC, ingested_at DESC`).
-  4. Gọi `align_arrow_to_schema()` để đồng nhất kiểu `timestamp` UTC không timezone của Athena Iceberg DDL (`TimestampType`) với PyArrow (`timestamp[us, tz=UTC]`), rồi ghi đè nguyên tử các phân vùng ngày bị ảnh hưởng vào `crypto_silver.bars`.
+  4. Gọi `align_arrow_to_schema()` cho từng bảng đầu vào trước khi `pa.concat_tables` (tránh lệch nhãn `timestamp[us, tz=Etc/UTC]` vs `UTC`) và đồng nhất với `timestamp` UTC không timezone của Athena Iceberg DDL, ép `SET TimeZone = 'UTC'` + `os.environ["TZ"] = "UTC"` (kèm `pytz` trong Docker image), dùng `.fetch_arrow_table()` của DuckDB, rồi ghi đè nguyên tử các phân vùng ngày bị ảnh hưởng vào `crypto_silver.bars`.
   5. Cập nhật lại các ngày bị ảnh hưởng trong `crypto_gold.agg_daily_crypto_ohlcv` và `crypto_gold.agg_daily_cross_exchange_spread`, đồng thời ghi log kết quả vào `crypto_ops.pipeline_audit`.
 
 ### C. Cold Bootstrap 1 Lần Duy Nhất Lên Cloud
 
-- Toàn bộ **104,657,836 dòng** lịch sử đã làm sạch trong Local `lakehouse.silver.bars` (`2,058` file Parquet theo ngày) được Cold Bootstrap 1 lần duy nhất lên Cloud `crypto_silver.bars` (kèm tính toán ban đầu cho `crypto_gold.agg_daily_*`) trước khi bật luồng Incremental `confirmed/` nếu muốn truy vấn trọn vẹn lịch sử 2021–nay trên Athena.
+- Dữ liệu lịch sử đã làm sạch trong Local `lakehouse.silver.bars` (`102,721,041` dòng / `2,060` file Parquet theo ngày thực tế đã đối soát) được Cold Bootstrap 1 lần duy nhất lên Cloud `crypto_silver.bars` qua `cloud/convergence/cold_bootstrap.py`.
+- Tầng Gold (`crypto_gold.agg_daily_crypto_ohlcv` và `agg_daily_cross_exchange_spread`) được khởi tạo ban đầu qua `cloud/convergence/bootstrap_gold_athena.py` theo từng quý (24 quý từ 2021–2026) để tránh giới hạn tối đa 100 open partition writers của Amazon Athena.
+- Giao diện khai thác Cloud đặt tại `cloud/dashboard/` (Streamlit + PyAthena + Glue Metadata + 3D MDX Cube Engine).
 
 ---
 
